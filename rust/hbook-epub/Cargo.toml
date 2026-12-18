@@ -23,7 +23,7 @@ percent-encoding = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 proptest = { workspace = true }
-zip = { workspace = true, package = "zip_write" }
+zip = { workspace = true }
 
 [profile.release]
 lto = "fat"
