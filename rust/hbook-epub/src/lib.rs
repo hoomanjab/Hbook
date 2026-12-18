@@ -56,7 +56,7 @@ pub mod spine;
 
 pub use chapter::EpubChapter;
 pub use container::Container;
-pub use manifest::Manifest;
+pub use manifest::{Manifest, ManifestItem};
 pub use opf::OpfPackage;
 pub use spine::Spine;
 
@@ -85,7 +85,7 @@ pub enum EpubError {
     Utf8(#[from] std::str::Utf8Error),
 
     #[error("URL decoding error: {0}")]
-    UrlDecode(#[from] percent_encoding::percent_decode_str::Error),
+    UrlDecode(#[from] percent_encoding::Error),
 }
 
 /// Result type for EPUB operations
