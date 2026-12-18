@@ -7,7 +7,7 @@ on:
     branches: [main, rust-migration]
 
 env:
-  RUST_VERSION: "1.82.0"
+  RUST_VERSION: "stable"
   JAVA_VERSION: "17"
   ANDROID_SDK_VERSION: "35"
   NDK_VERSION: "27.0.12077973"
