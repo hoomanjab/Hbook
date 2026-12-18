@@ -1,7 +1,7 @@
 //! JNI bindings for EPUB functionality
 
 use hbook_epub::{EpubBook, EpubChapter, EpubError};
-use jni::objects::{JClass, JString};
+use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jlong, jobject, jstring};
 use jni::JNIEnv;
 
@@ -107,7 +107,7 @@ pub fn get_chapter(
     let obj = env.new_object(
         chapter_class,
         constructor,
-        &[id.into(), href.into(), title.into(), html.into(), base_url.into()],
+        &[JObject::from(id), JObject::from(href), JObject::from(title), JObject::from(html), JObject::from(base_url)],
     )
     .map_err(|e| EpubError::InvalidStructure(format!("Failed to create EpubChapter object: {}", e)))?;
 

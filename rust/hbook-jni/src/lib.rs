@@ -25,14 +25,12 @@
     clippy::not_unsafe_ptr_arg_deref
 )]
 
-use std::os::raw::{c_char, c_int, c_long, c_void};
-use std::ptr;
 use std::sync::OnceLock;
 
 use hbook_epub::{EpubBook, EpubChapter, EpubError};
 use hbook_quote::{QuoteConfig, QuoteLayout, QuoteTheme, RenderedQuote};
 use hbook_store::{AndroidStore, Mark, MarkType, ReadingProgress, StoreBackend, StoreConfig};
-use jni::objects::{JClass, JObject, JString, JByteArray, ReleaseMode};
+use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jint, jlong, jobject, jstring};
 use jni::JNIEnv;
 use once_cell::sync::OnceCell;
@@ -56,7 +54,7 @@ static ANDROID_STORE: OnceCell<AndroidStore> = OnceCell::new();
 /// Called from Kotlin during Application/Activity startup
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_initStore(
-    env: JNIEnv,
+    _env: JNIEnv,
     _class: JClass,
 ) {
     // Initialize Android logger first
@@ -217,7 +215,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubChapter(
         let obj = env.new_object(
             chapter_class,
             constructor,
-            &[id.into(), href.into(), title.into(), html.into(), base_url.into()],
+            &[JObject::from(id), JObject::from(href), JObject::from(title), JObject::from(html), JObject::from(base_url)],
         )
         .map_err(|e| EpubError::InvalidStructure(format!("Failed to create EpubChapter object: {}", e)))?;
 

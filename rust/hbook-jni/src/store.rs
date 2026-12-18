@@ -5,6 +5,7 @@ use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 use crate::get_store;
+use serde_json;
 
 /// Save reading progress
 pub fn save_progress(

@@ -4,6 +4,7 @@ use hbook_quote::{QuoteConfig, QuoteLayout, QuoteTheme, RenderedQuote};
 use jni::objects::{JClass, JString};
 use jni::sys::{jfloat, jint, jstring};
 use jni::JNIEnv;
+use serde_json;
 
 /// Create quote layout and return JSON
 pub fn create_quote_layout(
