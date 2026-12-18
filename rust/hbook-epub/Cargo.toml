@@ -21,9 +21,9 @@ env_logger = { workspace = true }
 percent-encoding = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true, package = "tempfile_dev" }
-proptest = { workspace = true, package = "proptest_dev" }
-zip = { workspace = true, package = "zip_dev" }
+tempfile = { workspace = true }
+proptest = { workspace = true }
+zip = { workspace = true, package = "zip_write" }
 
 [profile.release]
 lto = "fat"

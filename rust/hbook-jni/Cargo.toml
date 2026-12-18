@@ -18,13 +18,13 @@ jni = { version = "0.21", features = ["strings"] }
 thiserror = { workspace = true }
 once_cell = "1.19"
 log = { workspace = true }
-android_logger = { version = "0.17", optional = true }
+android_logger = { version = "0.15", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-android_logger = { version = "0.17" }
+android_logger = { version = "0.15" }
 
 [dev-dependencies]
 jni = { version = "0.21", features = ["strings"] }
 log = { workspace = true }
 env_logger = { workspace = true }
-proptest = { workspace = true, package = "proptest_dev" }
+proptest = { workspace = true }

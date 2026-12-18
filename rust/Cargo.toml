@@ -31,10 +31,8 @@ jni = { version = "0.21", features = ["strings"] }
 once_cell = "1.19"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5.0"
-# Test dependencies (for member crates to reference)
-tempfile_dev = { package = "tempfile", version = "3.8" }
-proptest_dev = { package = "proptest", version = "1.2" }
-zip_dev = { package = "zip", version = "0.6", features = ["write"] }
+# Test-only dependency with write feature
+zip_write = { package = "zip", version = "0.6", features = ["write"] }
 
 [profile.release]
 lto = "fat"

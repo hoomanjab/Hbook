@@ -15,4 +15,4 @@ thiserror = { workspace = true }
 textwrap = "0.16"
 
 [dev-dependencies]
-proptest = { workspace = true, package = "proptest_dev" }
+proptest = { workspace = true }

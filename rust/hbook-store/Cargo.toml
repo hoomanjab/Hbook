@@ -18,5 +18,5 @@ chrono = { workspace = true }
 dirs = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true, package = "tempfile_dev" }
-proptest = { workspace = true, package = "proptest_dev" }
+tempfile = { workspace = true }
+proptest = { workspace = true }
