@@ -47,6 +47,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use walkdir::WalkDir;
 use zip::ZipArchive;
+use percent_encoding;
 
 pub mod chapter;
 pub mod container;
@@ -83,9 +84,6 @@ pub enum EpubError {
 
     #[error("UTF-8 decoding error: {0}")]
     Utf8(#[from] std::str::Utf8Error),
-
-    #[error("URL decoding error: {0}")]
-    UrlDecode(#[from] percent_encoding::Error),
 }
 
 /// Result type for EPUB operations
