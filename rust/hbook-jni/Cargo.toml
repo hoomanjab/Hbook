@@ -27,3 +27,4 @@ android_logger = { version = "0.17" }
 jni = { version = "0.21", features = ["strings"] }
 log = { workspace = true }
 env_logger = { workspace = true, optional = true }
+proptest = { workspace = true, package = "proptest_dev" }
