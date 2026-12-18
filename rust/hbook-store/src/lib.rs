@@ -51,8 +51,7 @@
     clippy::missing_panics_doc
 )]
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use thiserror::Error;
 
 pub mod android;

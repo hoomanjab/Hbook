@@ -5,7 +5,8 @@ use xmltree::Element;
 use crate::OpfPackage;
 
 /// Manifest mapping item ID to (href, media-type)
-pub type Manifest = HashMap<String, (String, String)>;
+#[derive(Debug, Clone, Default)]
+pub struct Manifest(pub HashMap<String, (String, String)>);
 
 impl Manifest {
     /// Build manifest from OPF package
@@ -16,7 +17,21 @@ impl Manifest {
             manifest.insert(item.id.clone(), (item.href.clone(), item.media_type.clone()));
         }
 
-        manifest
+        Self(manifest)
+    }
+}
+
+impl std::ops::Deref for Manifest {
+    type Target = HashMap<String, (String, String)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Manifest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
     }
 }
 

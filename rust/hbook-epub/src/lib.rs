@@ -47,7 +47,6 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use walkdir::WalkDir;
 use zip::ZipArchive;
-use xmltree::Element;
 
 pub mod chapter;
 pub mod container;
@@ -221,7 +220,7 @@ impl EpubBook {
 
             chapters.push(EpubChapter {
                 id: itemref.idref.clone(),
-                href: href.clone(),
+                href: href.to_string(),
                 title: chapter_title,
                 html,
                 base_url,

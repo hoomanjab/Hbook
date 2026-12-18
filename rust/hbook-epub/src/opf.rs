@@ -1,7 +1,7 @@
 //! OPF (Open Packaging Format) package document parsing
 
 use std::path::Path;
-use xmltree::Element;
+use xmltree::{Element, XMLNode};
 use crate::{EpubError, Result, ManifestItem};
 
 /// Parsed OPF package document
@@ -113,7 +113,7 @@ impl OpfPackage {
         let mut guide = Vec::new();
 
         for child in &root.children {
-            if let Element::Element(elem) = child {
+            if let XMLNode::Element(elem) = child {
                 match elem.name.as_str() {
                     "metadata" => metadata = Self::parse_metadata(elem)?,
                     "manifest" => manifest_items = Self::parse_manifest(elem)?,
@@ -140,7 +140,7 @@ impl OpfPackage {
         let mut metadata = Metadata::default();
 
         for child in &elem.children {
-            if let Element::Element(child_elem) = child {
+            if let XMLNode::Element(child_elem) = child {
                 // Handle namespaced elements (dc:title, etc.)
                 let local_name = child_elem
                     .name
@@ -205,7 +205,7 @@ impl OpfPackage {
         let mut items = Vec::new();
 
         for child in &elem.children {
-            if let Element::Element(item_elem) = child {
+            if let XMLNode::Element(item_elem) = child {
                 if item_elem.name == "item" {
                     if let Some(item) = ManifestItem::from_element(item_elem) {
                         items.push(item);
@@ -228,7 +228,7 @@ impl OpfPackage {
         };
 
         for child in &elem.children {
-            if let Element::Element(itemref_elem) = child {
+            if let XMLNode::Element(itemref_elem) = child {
                 if itemref_elem.name == "itemref" {
                     let idref = itemref_elem
                         .attributes
@@ -264,7 +264,7 @@ impl OpfPackage {
         let mut guide = Vec::new();
 
         for child in &elem.children {
-            if let Element::Element(ref_elem) = child {
+            if let XMLNode::Element(ref_elem) = child {
                 if ref_elem.name == "reference" {
                     let type_ = ref_elem
                         .attributes
@@ -295,7 +295,7 @@ impl OpfPackage {
         let mut guide = Vec::new();
 
         for child in &elem.children {
-            if let Element::Element(landmark_elem) = child {
+            if let XMLNode::Element(landmark_elem) = child {
                 let type_ = landmark_elem
                     .attributes
                     .get("type")

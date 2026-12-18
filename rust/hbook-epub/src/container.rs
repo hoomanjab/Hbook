@@ -1,7 +1,7 @@
 //! EPUB container.xml parsing
 
 use std::path::Path;
-use xmltree::Element;
+use xmltree::{Element, XMLNode};
 use crate::{EpubError, Result};
 
 /// Represents the container.xml file which points to the OPF package document
@@ -37,10 +37,10 @@ impl Container {
 
         // Find rootfiles element
         for child in &root.children {
-            if let Element::Element(elem) = child {
+            if let XMLNode::Element(elem) = child {
                 if elem.name == "rootfiles" {
                     for rootfile_child in &elem.children {
-                        if let Element::Element(rf_elem) = rootfile_child {
+                        if let XMLNode::Element(rf_elem) = rootfile_child {
                             if rf_elem.name == "rootfile" {
                                 let full_path = rf_elem
                                     .attributes
