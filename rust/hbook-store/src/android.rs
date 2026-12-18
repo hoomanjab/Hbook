@@ -30,7 +30,7 @@ impl AndroidStore {
 
     /// Set the JNI bridge (called from Kotlin during initialization)
     /// This is a no-op in the Rust library; the bridge is set up in hbook-jni
-    pub fn set_jni_bridge(&self, _bridge: AndroidStoreBridge) {
+    pub fn set_jni_bridge(&self, _bridge: impl AndroidStoreBridge) {
         // The actual JNI calls are made from Kotlin side
         // This exists for API compatibility
     }
