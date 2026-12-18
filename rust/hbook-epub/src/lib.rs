@@ -358,14 +358,14 @@ impl EpubBook {
 mod tests {
     use super::*;
     use std::io::Write;
+    use zip::write::FileOptions;
+    use zip::ZipWriter;
 
     fn create_test_epub() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let epub_path = dir.path().join("test.epub");
 
         // Create a minimal valid EPUB structure
-        use zip::write::FileOptions;
-        use zip::ZipWriter;
 
         let file = fs::File::create(&epub_path).unwrap();
         let mut zip = ZipWriter::new(file);
@@ -458,9 +458,6 @@ mod tests {
         let epub_path = dir.path().join("malicious.epub");
 
         // Create EPUB with path traversal attempt
-        use zip::write::FileOptions;
-        use zip::ZipWriter;
-
         let file = fs::File::create(&epub_path).unwrap();
         let mut zip = ZipWriter::new(file);
 
