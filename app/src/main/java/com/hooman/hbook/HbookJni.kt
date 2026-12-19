@@ -130,8 +130,8 @@ class HbookJni {
             return try {
                 val key = "${bookKey}.marks"
                 val existingJson = sPrefs.getString(key, "[]") ?: "[]"
-                val type = object : TypeToken<List<Mark>>() {}.type
-                val marks = sGson.fromJson<List<Mark>>(existingJson, type) ?: mutableListOf()
+                val type = object : TypeToken<MutableList<Mark>>() {}.type
+                val marks = sGson.fromJson<MutableList<Mark>>(existingJson, type) ?: mutableListOf()
 
                 marks.add(Mark(markType, text, note, timestamp))
 
@@ -179,7 +179,7 @@ class HbookJni {
         }
 
         @JvmStatic
-        private external fun nativeInitStore()
+        external fun nativeInitStore()
     }
 
     /**
@@ -192,14 +192,3 @@ class HbookJni {
         val timestamp: Long
     )
 }
-
-/**
- * EpubChapter data class matching Rust EpubChapter struct
- */
-data class EpubChapter(
-    val id: String,
-    val href: String,
-    val title: String,
-    val html: String,
-    val baseUrl: String
-)
