@@ -18,6 +18,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.PathInterpolator
 import android.view.inputmethod.InputMethodManager
@@ -58,12 +59,20 @@ class MainActivity : AppCompatActivity() {
     private var screen = Screen.HOME
     private var loadingBook = false
 
+    private var windowHost: FrameLayout? = null
     private var root: FrameLayout? = null
     private var content: FrameLayout? = null
     private var overlay: FrameLayout? = null
+    private var sheetHost: FrameLayout? = null
     private var sheetView: View? = null
     private var sheetClosing = false
     private var sheetOnDismiss: (() -> Unit)? = null
+    private var sheetReturnFocus: View? = null
+    private var sheetReclamp: (() -> Unit)? = null
+    private var insetLeft = 0
+    private var insetTop = 0
+    private var insetRight = 0
+    private var insetBottom = 0
 
     private var web: WebView? = null
     private var topBar: View? = null
@@ -114,21 +123,31 @@ class MainActivity : AppCompatActivity() {
         }
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
 
+        val h = FrameLayout(this)
         val r = FrameLayout(this)
         val c = FrameLayout(this)
         r.addView(c, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        setContentView(r)
+        h.addView(r, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        setContentView(h)
+        windowHost = h
         root = r
         content = c
-        ViewCompat.setOnApplyWindowInsetsListener(r) { v, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(h) { _, insets ->
             val bars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+            val bottom = maxOf(bars.bottom, ime.bottom)
+            insetLeft = bars.left
+            insetTop = bars.top
+            insetRight = bars.right
+            insetBottom = bottom
+            r.setPadding(bars.left, bars.top, bars.right, bottom)
+            sheetHost?.setPadding(bars.left, bars.top, bars.right, bottom)
+            sheetReclamp?.invoke()
             insets
         }
-        ViewCompat.requestApplyInsets(r)
+        ViewCompat.requestApplyInsets(h)
         onBackPressedDispatcher.addCallback(this, backCallback)
         buildHome()
     }
@@ -1030,19 +1049,20 @@ class MainActivity : AppCompatActivity() {
         animate: Boolean = true,
         onDismiss: (() -> Unit)? = null,
     ): ScrollView? {
-        val host = root ?: return null
-        removeOverlayImmediate()
+        val host = windowHost ?: return null
+        removeOverlayImmediate(preserveReturnFocus = true)
+        if (sheetReturnFocus == null) sheetReturnFocus = currentFocus
 
-        val availWidth = (if (host.width > 0) {
-            host.width - host.paddingLeft - host.paddingRight
+        val availWidth = ((if (host.width > 0) {
+            host.width
         } else {
             resources.displayMetrics.widthPixels
-        }).coerceAtLeast(dp(280))
-        val availHeight = (if (host.height > 0) {
-            host.height - host.paddingTop - host.paddingBottom
+        }) - insetLeft - insetRight).coerceAtLeast(dp(280))
+        val availHeight = ((if (host.height > 0) {
+            host.height
         } else {
             resources.displayMetrics.heightPixels
-        }).coerceAtLeast(dp(360))
+        }) - insetTop - insetBottom).coerceAtLeast(dp(360))
 
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1070,15 +1090,18 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.TOP
             setPadding(dp(24), dp(12), dp(12), dp(10))
         }
+        var titleView: TextView? = null
         if (!headless) {
             val titleColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val heading = hbText(title.orEmpty(), 22f, theme.fg, HbookType.serifBold).apply {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                textDirection = View.TEXT_DIRECTION_FIRST_STRONG
+                textAlignment = View.TEXT_ALIGNMENT_TEXT_START
+            }
+            titleView = heading
             titleColumn.addView(
-                hbText(title.orEmpty(), 22f, theme.fg, HbookType.serifBold).apply {
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                    textDirection = View.TEXT_DIRECTION_FIRST_STRONG
-                    textAlignment = View.TEXT_ALIGNMENT_TEXT_START
-                },
+                heading,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             )
             if (!subtitle.isNullOrBlank()) {
@@ -1104,9 +1127,8 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams(0, dp(1), 1f)
             )
         }
-        header.addView(
-            hbIconButton(R.drawable.ic_close, "Close", theme.fg, theme.tint) { dismissSheet() }
-        )
+        val closeButton = hbIconButton(R.drawable.ic_close, "Close", theme.fg, theme.tint) { dismissSheet() }
+        header.addView(closeButton)
         sheet.addView(
             header,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -1142,6 +1164,18 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        fun clampBody(available: Int) {
+            if (available <= 0) return
+            val cap = (available * ThemeTokens.layoutSheetMaxRatio).toInt().coerceAtLeast(dp(200))
+            val maxBody = (cap - fixedHeight).coerceAtLeast(dp(72))
+            val target = desiredBodyHeight.coerceAtMost(maxBody)
+            val lp = scroll.layoutParams
+            if (lp != null && lp.height != target) {
+                lp.height = target
+                scroll.layoutParams = lp
+            }
+        }
+
         val ov = FrameLayout(this)
         val scrim = View(this).apply {
             background = ColorDrawable(Color.argb(128, 0, 0, 0))
@@ -1154,11 +1188,19 @@ class MainActivity : AppCompatActivity() {
             scrim,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
-        ov.addView(
+        val insetHost = FrameLayout(this).apply {
+            setPadding(insetLeft, insetTop, insetRight, insetBottom)
+            clipToPadding = false
+        }
+        insetHost.addView(
             sheet,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
             )
+        )
+        ov.addView(
+            insetHost,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         if (animate) {
             scrim.alpha = 0f
@@ -1166,15 +1208,21 @@ class MainActivity : AppCompatActivity() {
         }
         overlay = ov
         sheetView = sheet
+        sheetHost = insetHost
         sheetClosing = false
         sheetOnDismiss = onDismiss
         ViewCompat.setAccessibilityPaneTitle(sheet, title ?: "Dialog")
-        applyWindowSurface(theme.surface, theme.dark)
         host.addView(
             ov,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         content?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        val openFocus = titleView ?: closeButton
+        openFocus.post {
+            if (overlay === ov && openFocus.isAttachedToWindow) {
+                openFocus.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
+            }
+        }
         if (animate) {
             scrim.animate().alpha(1f).setDuration(ThemeTokens.motionFast.toLong()).start()
             sheet.animate()
@@ -1183,18 +1231,12 @@ class MainActivity : AppCompatActivity() {
                 .setInterpolator(sheetDecelerate)
                 .start()
         }
+        sheetReclamp = {
+            val h = if (host.height > 0) host.height else resources.displayMetrics.heightPixels
+            clampBody(h - insetTop - insetBottom)
+        }
         ov.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
-            val available = bottom - top
-            if (available > 0) {
-                val cap = (available * ThemeTokens.layoutSheetMaxRatio).toInt().coerceAtLeast(dp(200))
-                val maxBody = (cap - fixedHeight).coerceAtLeast(dp(72))
-                val target = desiredBodyHeight.coerceAtMost(maxBody)
-                val lp = scroll.layoutParams
-                if (lp != null && lp.height != target) {
-                    lp.height = target
-                    scroll.layoutParams = lp
-                }
-            }
+            clampBody((bottom - top) - insetTop - insetBottom)
         }
         return scroll
     }
@@ -1227,29 +1269,40 @@ class MainActivity : AppCompatActivity() {
     private fun finishDismiss(ov: FrameLayout, after: (() -> Unit)?) {
         if (overlay !== ov) return
         val onDismiss = sheetOnDismiss
-        root?.removeView(ov)
+        val returnTo = sheetReturnFocus
+        windowHost?.removeView(ov)
         overlay = null
+        sheetHost = null
         sheetView = null
+        sheetReclamp = null
         sheetClosing = false
         sheetOnDismiss = null
+        sheetReturnFocus = null
         content?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         applyAppliedWindowSurface()
         onDismiss?.invoke()
         after?.invoke()
+        if (overlay == null && returnTo != null && returnTo.isAttachedToWindow) {
+            returnTo.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
+        }
     }
 
-    private fun removeOverlayImmediate() {
-        val ov = overlay ?: return
+    private fun removeOverlayImmediate(preserveReturnFocus: Boolean = false) {
+        val ov = overlay
+        if (!preserveReturnFocus) sheetReturnFocus = null
+        if (ov == null) return
         hideKeyboard()
         val sh = sheetView
         val onDismiss = sheetOnDismiss
         overlay = null
+        sheetHost = null
         sheetView = null
+        sheetReclamp = null
         sheetClosing = false
         sheetOnDismiss = null
         sh?.animate()?.cancel()
         ov.removeAllViews()
-        root?.removeView(ov)
+        windowHost?.removeView(ov)
         content?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         applyAppliedWindowSurface()
         onDismiss?.invoke()
@@ -2130,16 +2183,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearNotice() {
-        val r = root
-        noticeRunnable?.let { r?.removeCallbacks(it) }
-        noticeRunnable = null
         val view = noticeView
+        noticeRunnable?.let { runnable ->
+            view?.removeCallbacks(runnable)
+            root?.removeCallbacks(runnable)
+        }
+        noticeRunnable = null
         noticeView = null
         view?.let { (it.parent as? ViewGroup)?.removeView(it) }
     }
 
     private fun showNotice(message: String, iconRes: Int? = null) {
-        val host = root ?: return
+        val overOverlay = overlay != null
+        val host = overlay ?: root ?: return
         val t = appliedTheme()
         clearNotice()
 
@@ -2151,6 +2207,7 @@ class MainActivity : AppCompatActivity() {
             background = roundedBg(t.fg, ThemeTokens.radiusPill)
             elevation = dpF(6)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         if (iconRes != null) {
             capsule.addView(
@@ -2158,11 +2215,8 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) }
             )
         }
-        val avail = if (host.width > 0) {
-            host.width - host.paddingLeft - host.paddingRight
-        } else {
-            resources.displayMetrics.widthPixels
-        }
+        val avail = ((if (host.width > 0) host.width else resources.displayMetrics.widthPixels) -
+            host.paddingLeft - host.paddingRight - (if (overOverlay) insetLeft + insetRight else 0))
         val labelMax = (avail - dp(48) - dp(32) - (if (iconRes != null) dp(24) else 0))
             .coerceAtLeast(dp(120))
         capsule.addView(
@@ -2182,14 +2236,19 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             ).apply {
-                bottomMargin = dp(84)
-                marginStart = dp(24)
-                marginEnd = dp(24)
+                bottomMargin = dp(84) + if (overOverlay) insetBottom else 0
+                marginStart = dp(24) + if (overOverlay) insetLeft else 0
+                marginEnd = dp(24) + if (overOverlay) insetRight else 0
             }
         )
         noticeView = capsule
         capsule.alpha = 0f
         capsule.translationY = dpF(6)
+        capsule.post {
+            if (noticeView === capsule && capsule.isAttachedToWindow) {
+                capsule.announceForAccessibility(message)
+            }
+        }
         capsule.animate()
             .alpha(1f)
             .translationY(0f)
@@ -2210,7 +2269,7 @@ class MainActivity : AppCompatActivity() {
                 .start()
         }
         noticeRunnable = fade
-        host.postDelayed(fade, ThemeTokens.motionNoticeMs.toLong())
+        capsule.postDelayed(fade, ThemeTokens.motionNoticeMs.toLong())
     }
 
     companion object {
