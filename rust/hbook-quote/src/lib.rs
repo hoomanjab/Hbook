@@ -40,18 +40,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
-#![warn(
-    missing_docs,
-    clippy::all,
-    clippy::pedantic,
-    clippy::nursery,
-    clippy::cargo
-)]
-#![allow(
-    clippy::module_name_repetitions,
-    clippy::missing_errors_doc,
-    clippy::missing_panics_doc
-)]
+#![warn(missing_docs)]
 
 use std::fmt;
 use textwrap::wrap;
@@ -60,12 +49,15 @@ use thiserror::Error;
 /// Errors that can occur during quote layout
 #[derive(Debug, Error)]
 pub enum QuoteError {
+    /// The input text was empty or whitespace only.
     #[error("Text is empty")]
     EmptyText,
 
+    /// The text exceeded the configured maximum character and line limits.
     #[error("Text too long for card: {0} chars, max {1}")]
     TextTooLong(usize, usize),
 
+    /// The quote configuration was invalid or an operation could not be completed.
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
 }
@@ -168,17 +160,11 @@ impl QuoteLayout {
             return Err(QuoteError::EmptyText);
         }
 
-        // Clean and normalize text
-        let cleaned = Self::clean_text(text);
-
         // Estimate max characters based on config
         let max_chars = self.config.max_chars_per_line;
 
-        // Wrap text using textwrap
-        let wrapped = wrap(&cleaned, max_chars);
-
-        // Limit to max lines
-        let mut lines: Vec<String> = wrapped.into_iter().map(|s| s.to_string()).collect();
+        // Normalize each explicit line and wrap it independently
+        let mut lines = Self::wrapped_lines(text, max_chars);
 
         self.truncated = false;
         if lines.len() > self.config.max_lines {
@@ -234,6 +220,20 @@ impl QuoteLayout {
         result.trim().to_string()
     }
 
+    /// Normalize each explicit line and wrap it to the maximum character width
+    fn wrapped_lines(text: &str, max_chars: usize) -> Vec<String> {
+        text.lines()
+            .map(Self::clean_text)
+            .filter(|line| !line.is_empty())
+            .flat_map(|line| {
+                wrap(line.as_str(), max_chars)
+                    .into_iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     /// Estimate text dimensions for a given string (approximate)
     /// This is a rough estimation - actual measurement should be done on platform
     pub fn estimate_text_width(&self, text: &str) -> f32 {
@@ -244,14 +244,15 @@ impl QuoteLayout {
 
     /// Check if text would fit without truncation
     pub fn would_fit(&self, text: &str) -> bool {
-        let cleaned = Self::clean_text(text);
-        let wrapped = wrap(&cleaned, self.config.max_chars_per_line);
+        let wrapped = Self::wrapped_lines(text, self.config.max_chars_per_line);
         wrapped.len() <= self.config.max_lines
     }
 }
 
+use serde::Serialize;
+
 /// Rendered quote card data (platform-agnostic)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RenderedQuote {
     /// Card width
     pub width: u32,
@@ -264,15 +265,23 @@ pub struct RenderedQuote {
 }
 
 /// A single line of rendered text
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RenderedLine {
+    /// Line text content
     pub text: String,
+    /// X position in pixels
     pub x: f32,
+    /// Y position in pixels
     pub y: f32,
+    /// Text color as ARGB u32
     pub color: u32,
+    /// Font size in pixels
     pub font_size: f32,
+    /// Font family name
     pub font_family: String,
+    /// Whether the line is bold
     pub bold: bool,
+    /// Whether the line is italic
     pub italic: bool,
 }
 
@@ -307,11 +316,17 @@ impl QuoteLayout {
 /// Theme colors for quote cards (matching Kotlin PaperTheme)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteTheme {
+    /// Warm ivory paper theme
     Ivory,
+    /// Clean white theme
     White,
+    /// Dark night reading theme
     Night,
+    /// Muted green moss theme
     Moss,
+    /// Soft rose theme
     Rose,
+    /// Deep petrol blue theme
     Petrol,
 }
 
