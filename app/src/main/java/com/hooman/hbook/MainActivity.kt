@@ -41,6 +41,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.doOnLayout
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -68,7 +69,9 @@ class MainActivity : AppCompatActivity() {
     private var sheetClosing = false
     private var sheetOnDismiss: (() -> Unit)? = null
     private var sheetReturnFocus: View? = null
+    private var sheetReturnInputFocus: View? = null
     private var sheetReclamp: (() -> Unit)? = null
+    private var lastTriggerRef: WeakReference<View>? = null
     private var insetLeft = 0
     private var insetTop = 0
     private var insetRight = 0
@@ -170,6 +173,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun appliedTheme(): ThemeTokens.PaperTheme = ThemeTokens.themes[themeIndex]
+
+    internal fun recordTrigger(view: View) {
+        lastTriggerRef = WeakReference(view)
+    }
 
     private fun destroyWeb() {
         val old = web
@@ -337,7 +344,7 @@ class MainActivity : AppCompatActivity() {
             iconRes = if (loadingBook) null else R.drawable.ic_open,
             loading = loadingBook
         )
-        if (!loadingBook) button.setOnClickListener { pickBook() }
+        if (!loadingBook) button.bindHbookClick { pickBook() }
         box.addView(
             button,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -445,8 +452,8 @@ class MainActivity : AppCompatActivity() {
         )
         row.hideFromAccessibility()
         row.markAsButton(label)
-        row.setOnClickListener {
-            val loaded = book ?: return@setOnClickListener
+        row.bindHbookClick {
+            val loaded = book ?: return@bindHbookClick
             chapterIndex = store.chapter(bookKey).coerceIn(0, loaded.chapters.lastIndex)
             buildReader()
         }
@@ -494,7 +501,7 @@ class MainActivity : AppCompatActivity() {
             }
         )
         link.markAsButton(label)
-        if (!loadingBook) link.setOnClickListener { pickBook() }
+        if (!loadingBook) link.bindHbookClick { pickBook() }
         return link.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -776,7 +783,7 @@ class MainActivity : AppCompatActivity() {
         )
         item.hideFromAccessibility()
         item.markAsButton(label)
-        item.setOnClickListener { if (item.isEnabled) onClick() }
+        item.bindHbookClick { if (item.isEnabled) onClick() }
         item.isClickable = enabled
         item.isFocusable = enabled
         item.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
@@ -1048,10 +1055,24 @@ class MainActivity : AppCompatActivity() {
         footer: View? = null,
         animate: Boolean = true,
         onDismiss: (() -> Unit)? = null,
+        returnFocus: View? = null,
     ): ScrollView? {
         val host = windowHost ?: return null
         removeOverlayImmediate(preserveReturnFocus = true)
-        if (sheetReturnFocus == null) sheetReturnFocus = currentFocus
+        if (sheetReturnInputFocus == null || sheetReturnInputFocus?.isAttachedToWindow != true) {
+            sheetReturnInputFocus = currentFocus
+        }
+        val existingReturn = sheetReturnFocus
+        if (existingReturn == null || !existingReturn.isAttachedToWindow) {
+            val trigger = lastTriggerRef?.get()
+            val focused = currentFocus
+            sheetReturnFocus = when {
+                returnFocus != null && returnFocus.isAttachedToWindow && returnFocus.isShown -> returnFocus
+                trigger != null && trigger.isAttachedToWindow && trigger.isShown -> trigger
+                focused != null && focused.isAttachedToWindow && focused.isShown -> focused
+                else -> null
+            }
+        }
 
         val availWidth = ((if (host.width > 0) {
             host.width
@@ -1217,7 +1238,11 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         content?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        val openFocus = titleView ?: closeButton
+        content?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        val openFocus: View = titleView ?: closeButton
+        openFocus.isFocusable = true
+        openFocus.isFocusableInTouchMode = true
+        openFocus.requestFocus()
         openFocus.post {
             if (overlay === ov && openFocus.isAttachedToWindow) {
                 openFocus.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
@@ -1269,7 +1294,6 @@ class MainActivity : AppCompatActivity() {
     private fun finishDismiss(ov: FrameLayout, after: (() -> Unit)?) {
         if (overlay !== ov) return
         val onDismiss = sheetOnDismiss
-        val returnTo = sheetReturnFocus
         windowHost?.removeView(ov)
         overlay = null
         sheetHost = null
@@ -1277,19 +1301,31 @@ class MainActivity : AppCompatActivity() {
         sheetReclamp = null
         sheetClosing = false
         sheetOnDismiss = null
-        sheetReturnFocus = null
         content?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        content?.descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
         applyAppliedWindowSurface()
         onDismiss?.invoke()
         after?.invoke()
-        if (overlay == null && returnTo != null && returnTo.isAttachedToWindow) {
-            returnTo.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
+        if (overlay == null) {
+            val returnTo = sheetReturnFocus
+            val returnInput = sheetReturnInputFocus
+            sheetReturnFocus = null
+            sheetReturnInputFocus = null
+            if (returnInput != null && returnInput.isAttachedToWindow) {
+                returnInput.requestFocus()
+            }
+            if (returnTo != null && returnTo.isAttachedToWindow) {
+                returnTo.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null)
+            }
         }
     }
 
     private fun removeOverlayImmediate(preserveReturnFocus: Boolean = false) {
         val ov = overlay
-        if (!preserveReturnFocus) sheetReturnFocus = null
+        if (!preserveReturnFocus) {
+            sheetReturnFocus = null
+            sheetReturnInputFocus = null
+        }
         if (ov == null) return
         hideKeyboard()
         val sh = sheetView
@@ -1304,6 +1340,7 @@ class MainActivity : AppCompatActivity() {
         ov.removeAllViews()
         windowHost?.removeView(ov)
         content?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        content?.descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
         applyAppliedWindowSurface()
         onDismiss?.invoke()
     }
@@ -1417,7 +1454,7 @@ class MainActivity : AppCompatActivity() {
                 tile.hideFromAccessibility()
                 tile.markAsButton("${tileTheme.name} paper, ${tileTheme.tagline}")
                 tile.isSelected = selected
-                tile.setOnClickListener {
+                tile.bindHbookClick {
                     appearanceThemeIndex = ThemeTokens.themes.indexOfFirst { it.id == tileTheme.id }
                         .coerceAtLeast(0)
                     showAppearanceSheet(animate = false)
@@ -1548,7 +1585,7 @@ class MainActivity : AppCompatActivity() {
                 isSelected = selected
                 foreground = ripple(draft.tint, 10)
                 markAsButton("Line spacing $optionLabel")
-                setOnClickListener {
+                bindHbookClick {
                     appearanceLineHeight = value
                     showAppearanceSheet(animate = false)
                 }
@@ -1573,7 +1610,7 @@ class MainActivity : AppCompatActivity() {
 
         val applyButton = HbPrimaryButton(this).apply {
             configure(draft, "Apply")
-            setOnClickListener {
+            bindHbookClick {
                 themeIndex = appearanceThemeIndex
                 fontSize = appearanceFontSize
                 lineHeight = appearanceLineHeight
@@ -1612,7 +1649,7 @@ class MainActivity : AppCompatActivity() {
         button.isEnabled = enabled
         button.alpha = if (enabled) 1f else 0.35f
         button.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-        if (enabled) button.setOnClickListener { onClick() }
+        if (enabled) button.bindHbookClick { onClick() }
         return button
     }
 
@@ -1653,7 +1690,7 @@ class MainActivity : AppCompatActivity() {
             )
             row.hideFromAccessibility()
             row.markAsButton(label)
-            row.setOnClickListener { run() }
+            row.bindHbookClick { run() }
             column.addView(
                 row,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -1747,7 +1784,7 @@ class MainActivity : AppCompatActivity() {
             row.markAsButton(
                 "Chapter ${index + 1}, ${chapter.title}" + if (active) ", current" else ""
             )
-            row.setOnClickListener {
+            row.bindHbookClick {
                 chapterIndex = index
                 store.saveProgress(bookKey, chapterIndex, 0)
                 lastScrollY = 0
@@ -1950,7 +1987,7 @@ class MainActivity : AppCompatActivity() {
             actionRows(t, actions),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        showSheet(t, "Selection", bodyContent = body, onDismiss = { clearWebSelection() })
+        showSheet(t, "Selection", bodyContent = body, onDismiss = { clearWebSelection() }, returnFocus = web)
     }
 
     private fun showNoteSheet(passage: String) {
@@ -2015,7 +2052,7 @@ class MainActivity : AppCompatActivity() {
         )
         val save = HbPrimaryButton(this).apply {
             configure(t, "Save note")
-            setOnClickListener {
+            bindHbookClick {
                 val noteText = input.text.toString().replace(Regex("\\s+"), " ").trim()
                 store.saveMark(bookKey, "Note", passage, noteText)
                 dismissSheet { showNotice("Note saved", R.drawable.ic_check) }
@@ -2081,7 +2118,7 @@ class MainActivity : AppCompatActivity() {
         )
         val share = HbPrimaryButton(this).apply {
             configure(t, "Share quote card", R.drawable.ic_share)
-            setOnClickListener {
+            bindHbookClick {
                 try {
                     val file = File(cacheDir, "quote-${System.currentTimeMillis()}.png")
                     file.outputStream().use { out ->
@@ -2171,7 +2208,7 @@ class MainActivity : AppCompatActivity() {
         )
         val button = HbPrimaryButton(this).apply {
             configure(t, "Choose another file", R.drawable.ic_open)
-            setOnClickListener { dismissSheet { pickBook() } }
+            bindHbookClick { dismissSheet { pickBook() } }
         }
         showSheet(
             t,

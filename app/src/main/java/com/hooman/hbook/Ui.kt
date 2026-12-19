@@ -1,6 +1,7 @@
 package com.hooman.hbook
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -96,6 +97,21 @@ internal fun Context.hbIcon(res: Int, sizeDp: Int, tint: Int): ImageView = Image
     layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
 }
 
+/** Records the triggering view so bottom sheets can restore focus when they close. */
+internal fun View.bindHbookClick(action: () -> Unit) {
+    setOnClickListener { v ->
+        var ctx: Context? = v.context
+        while (ctx != null) {
+            if (ctx is MainActivity) {
+                ctx.recordTrigger(v)
+                break
+            }
+            ctx = (ctx as? ContextWrapper)?.baseContext
+        }
+        action()
+    }
+}
+
 internal fun View.markAsButton(label: CharSequence? = null) {
     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
     if (label != null) contentDescription = label
@@ -134,7 +150,7 @@ internal fun Context.hbIconButton(
     setPadding(dp(12), dp(12), dp(12), dp(12))
     foreground = ripple(pressed, ThemeTokens.radiusSm)
     layoutParams = LinearLayout.LayoutParams(dp(ThemeTokens.layoutTouch), dp(ThemeTokens.layoutTouch))
-    setOnClickListener { onClick() }
+    bindHbookClick { onClick() }
 }
 
 /**
@@ -235,5 +251,5 @@ internal fun Context.hbTextButton(
     isFocusable = true
     background = ripple(theme.tint, ThemeTokens.radiusSm)
     markAsButton(label)
-    setOnClickListener { onClick() }
+    bindHbookClick { onClick() }
 }
