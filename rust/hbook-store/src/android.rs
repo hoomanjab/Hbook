@@ -39,20 +39,30 @@ impl AndroidStore {
 /// Bridge trait for JNI callbacks from Kotlin
 /// Implement this in the hbook-jni crate
 pub trait AndroidStoreBridge: Send + Sync {
+    /// Persist reading progress for a book
     fn save_progress(&self, book_key: &str, chapter: i32, scroll_y: i32) -> Result<()>;
+    /// Read reading progress for a book
     fn get_progress(&self, book_key: &str) -> (i32, i32);
+    /// Persist a mark for a book
     fn save_mark(&self, book_key: &str, mark_type: &str, text: &str, note: &str, timestamp: i64) -> Result<()>;
+    /// Read all marks for a book
     fn get_marks(&self, book_key: &str) -> Vec<StoredMark>;
+    /// Remove all data for a single book
     fn clear_book(&self, book_key: &str) -> Result<()>;
+    /// Remove all data for all books
     fn clear_all(&self) -> Result<()>;
 }
 
 /// Mark data returned from Android
 #[derive(Debug, Clone)]
 pub struct StoredMark {
+    /// Mark type name (`Note`, `Highlight`, or `Quote`)
     pub type_: String,
+    /// Selected text
     pub text: String,
+    /// Optional note text
     pub note: String,
+    /// Creation timestamp in Unix milliseconds
     pub timestamp: i64,
 }
 

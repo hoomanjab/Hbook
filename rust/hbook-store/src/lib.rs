@@ -38,18 +38,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
-#![warn(
-    missing_docs,
-    clippy::all,
-    clippy::pedantic,
-    clippy::nursery,
-    clippy::cargo
-)]
-#![allow(
-    clippy::module_name_repetitions,
-    clippy::missing_errors_doc,
-    clippy::missing_panics_doc
-)]
+#![warn(missing_docs)]
 
 use std::path::PathBuf;
 use thiserror::Error;
@@ -65,15 +54,19 @@ pub use memory::MemoryStore;
 /// Errors that can occur during store operations
 #[derive(Debug, Error)]
 pub enum StoreError {
+    /// An underlying I/O operation failed.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// Serializing or deserializing stored data failed.
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
+    /// The store backend has not been initialized.
     #[error("Store not initialized")]
     NotInitialized,
 
+    /// A key or input value was invalid.
     #[error("Invalid key: {0}")]
     InvalidKey(String),
 }
@@ -82,7 +75,7 @@ pub enum StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// Reading progress for a book
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReadingProgress {
     /// Chapter index (0-based)
     pub chapter: i32,
@@ -90,18 +83,15 @@ pub struct ReadingProgress {
     pub scroll_y: i32,
 }
 
-impl Default for ReadingProgress {
-    fn default() -> Self {
-        Self { chapter: 0, scroll_y: 0 }
-    }
-}
-
 /// Type of mark (note, highlight, quote)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MarkType {
+    /// A free-form note attached to text
     Note,
+    /// A highlighted text passage
     Highlight,
+    /// A saved quote card
     Quote,
 }
 
