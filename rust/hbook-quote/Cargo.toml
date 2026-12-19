@@ -1,0 +1,19 @@
+[package]
+name = "hbook-quote"
+version.workspace = true
+edition.workspace = true
+description = "Quote card text layout and rendering for Hbook"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hbook_quote"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+thiserror = { workspace = true }
+textwrap = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+proptest = { workspace = true }

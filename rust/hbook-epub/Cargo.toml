@@ -1,0 +1,25 @@
+[package]
+name = "hbook-epub"
+version.workspace = true
+edition.workspace = true
+description = "Safe Rust EPUB parsing library for Hbook"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hbook_epub"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zip = { workspace = true }
+xmltree = { workspace = true }
+thiserror = { workspace = true }
+encoding_rs = { workspace = true }
+log = { workspace = true }
+percent-encoding = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+zip = { workspace = true }
+env_logger = { workspace = true }

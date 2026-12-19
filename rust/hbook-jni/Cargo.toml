@@ -1,0 +1,32 @@
+[package]
+name = "hbook-jni"
+version.workspace = true
+edition.workspace = true
+description = "JNI bindings for Hbook Rust modules"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hbook_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+hbook-epub = { path = "../hbook-epub" }
+hbook-store = { path = "../hbook-store" }
+hbook-quote = { path = "../hbook-quote" }
+jni = { workspace = true }
+thiserror = { workspace = true }
+once_cell = { workspace = true }
+log = { workspace = true }
+android_logger = { version = "0.15", optional = true }
+serde_json = { workspace = true }
+env_logger = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = { version = "0.15" }
+
+[dev-dependencies]
+jni = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+proptest = { workspace = true }

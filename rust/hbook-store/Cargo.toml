@@ -1,0 +1,22 @@
+[package]
+name = "hbook-store"
+version.workspace = true
+edition.workspace = true
+description = "Reading position and marks persistence for Hbook"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hbook_store"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proptest = { workspace = true }

@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "hbook-epub",
+    "hbook-store",
+    "hbook-quote",
+    "hbook-jni",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/hooman/hbook"
+
+[workspace.dependencies]
+zip = "0.6"
+xmltree = "0.10"
+thiserror = "1.0"
+encoding_rs = "0.8"
+log = "0.4"
+env_logger = "0.11"
+tempfile = "3.8"
+proptest = "1.2"
+percent-encoding = "2.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+textwrap = "0.16"
+jni = "0.21"
+once_cell = "1.19"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5.0"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+debug = true
