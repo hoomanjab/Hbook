@@ -12,29 +12,13 @@
 //! All exported functions are wrapped with panic catching to prevent
 //! unwinding across the FFI boundary.
 
-#![warn(
-    clippy::all,
-    clippy::pedantic,
-    clippy::nursery,
-    clippy::cargo
-)]
-#![allow(
-    clippy::module_name_repetitions,
-    clippy::missing_errors_doc,
-    clippy::missing_panics_doc,
-    clippy::not_unsafe_ptr_arg_deref
-)]
-
-use std::sync::OnceLock;
-
-use hbook_epub::{EpubBook, EpubChapter, EpubError};
-use hbook_quote::{QuoteConfig, QuoteLayout, QuoteTheme, RenderedQuote};
-use hbook_store::{AndroidStore, Mark, MarkType, ReadingProgress, StoreBackend, StoreConfig};
-use jni::objects::{JClass, JObject, JString};
+use hbook_epub::EpubBook;
+use hbook_quote::{QuoteLayout, QuoteTheme};
+use hbook_store::{AndroidStore, Mark, MarkType, ReadingProgress, StoreBackend, StoreError};
+use jni::objects::{JClass, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jobject, jstring};
 use jni::JNIEnv;
 use once_cell::sync::OnceCell;
-use serde_json;
 
 mod epub;
 mod store;
@@ -52,6 +36,9 @@ static ANDROID_STORE: OnceCell<AndroidStore> = OnceCell::new();
 
 /// Initialize the global Android store and Android logger
 /// Called from Kotlin during Application/Activity startup
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv` for the current thread.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_initStore(
     _env: JNIEnv,
@@ -80,32 +67,41 @@ fn get_store() -> Option<&'static AndroidStore> {
 pub type EpubBookHandle = *mut EpubBook;
 
 /// Open an EPUB file and return a handle
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`; `path` must be a valid
+/// `java.lang.String` reference.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_openEpub(
     env: JNIEnv,
     _class: JClass,
     path: JString,
 ) -> jlong {
-    crate::jni_fn_long!(env, _class, {
+    crate::jni_fn_long!(env, _class, |env| -> Result<jlong, String> {
         let path_str = env.get_string(&path)
-            .map_err(|e| EpubError::InvalidStructure(format!("Invalid path string: {}", e)))?
+            .map_err(|e| format!("Invalid path string: {}", e))?
             .to_string_lossy()
             .to_string();
 
-        let book = EpubBook::open(&path_str)?;
+        let book = EpubBook::open(&path_str).map_err(|e| e.to_string())?;
         let boxed = Box::new(book);
         Ok(Box::into_raw(boxed) as jlong)
     })
 }
 
 /// Free an EPUB book handle
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`. `handle` must be 0 or a
+/// live handle returned by [`Java_com_hooman_hbook_HbookJni_openEpub`] that has
+/// not already been freed.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_freeEpub(
-    _env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     handle: jlong,
 ) {
-    crate::jni_fn_void!(_env, _class, {
+    crate::jni_fn_void!(env, _class, |_env| -> Result<(), String> {
         if handle != 0 {
             let _ = Box::from_raw(handle as EpubBookHandle);
         }
@@ -114,53 +110,65 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_freeEpub(
 }
 
 /// Get book title
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`. `handle` must be 0 or a
+/// live handle returned by [`Java_com_hooman_hbook_HbookJni_openEpub`].
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubTitle(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
 ) -> jstring {
-    crate::jni_fn_string!(env, _class, {
+    crate::jni_fn_string!(env, _class, |env| -> Result<jstring, String> {
         if handle == 0 {
-            return Err(EpubError::InvalidStructure("Null handle".to_string()));
+            return Err("Null handle".to_string());
         }
 
         let book = &*(handle as *const EpubBook);
         let title = env.new_string(&book.title)
-            .map_err(|e| EpubError::InvalidStructure(format!("Failed to create Java string: {}", e)))?;
+            .map_err(|e| format!("Failed to create Java string: {}", e))?;
         Ok(title.into_raw())
     })
 }
 
 /// Get book author
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`. `handle` must be 0 or a
+/// live handle returned by [`Java_com_hooman_hbook_HbookJni_openEpub`].
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubAuthor(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
 ) -> jstring {
-    crate::jni_fn_string!(env, _class, {
+    crate::jni_fn_string!(env, _class, |env| -> Result<jstring, String> {
         if handle == 0 {
-            return Err(EpubError::InvalidStructure("Null handle".to_string()));
+            return Err("Null handle".to_string());
         }
 
         let book = &*(handle as *const EpubBook);
         let author = env.new_string(&book.author)
-            .map_err(|e| EpubError::InvalidStructure(format!("Failed to create Java string: {}", e)))?;
+            .map_err(|e| format!("Failed to create Java string: {}", e))?;
         Ok(author.into_raw())
     })
 }
 
 /// Get number of chapters
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`. `handle` must be 0 or a
+/// live handle returned by [`Java_com_hooman_hbook_HbookJni_openEpub`].
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubChapterCount(
-    _env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
     handle: jlong,
 ) -> jint {
-    crate::jni_fn_int!(_env, _class, {
+    crate::jni_fn_int!(env, _class, |_env| -> Result<jint, String> {
         if handle == 0 {
-            return Err(EpubError::InvalidStructure("Null handle".to_string()));
+            return Err("Null handle".to_string());
         }
 
         let book = &*(handle as *const EpubBook);
@@ -169,6 +177,10 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubChapterCount
 }
 
 /// Get chapter by index
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`. `handle` must be 0 or a
+/// live handle returned by [`Java_com_hooman_hbook_HbookJni_openEpub`].
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubChapter(
     env: JNIEnv,
@@ -176,48 +188,47 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubChapter(
     handle: jlong,
     index: jint,
 ) -> jobject {
-    crate::jni_fn_object!(env, _class, {
+    crate::jni_fn_object!(env, _class, |env| -> Result<jobject, String> {
         if handle == 0 || index < 0 {
-            return Err(EpubError::InvalidStructure("Invalid handle or index".to_string()));
+            return Err("Invalid handle or index".to_string());
         }
 
         let book = &*(handle as *const EpubBook);
         let idx = index as usize;
 
         if idx >= book.chapters.len() {
-            return Err(EpubError::InvalidStructure("Chapter index out of bounds".to_string()));
+            return Err("Chapter index out of bounds".to_string());
         }
 
         let chapter = &book.chapters[idx];
 
         // Create Java EpubChapter object
         let chapter_class = env.find_class("com/hooman/hbook/EpubChapter")
-            .map_err(|e| EpubError::InvalidStructure(format!("EpubChapter class not found: {}", e)))?;
-
-        let constructor = env.get_method_id(
-            chapter_class,
-            "<init>",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-        )
-        .map_err(|e| EpubError::InvalidStructure(format!("EpubChapter constructor not found: {}", e)))?;
+            .map_err(|e| format!("EpubChapter class not found: {}", e))?;
 
         let id = env.new_string(&chapter.id)
-            .map_err(|e| EpubError::InvalidStructure(format!("Failed to create id string: {}", e)))?;
+            .map_err(|e| format!("Failed to create id string: {}", e))?;
         let href = env.new_string(&chapter.href)
-            .map_err(|e| EpubError::InvalidStructure(format!("Failed to create href string: {}", e)))?;
+            .map_err(|e| format!("Failed to create href string: {}", e))?;
         let title = env.new_string(&chapter.title)
-            .map_err(|e| EpubError::InvalidStructure(format!("Failed to create title string: {}", e)))?;
+            .map_err(|e| format!("Failed to create title string: {}", e))?;
         let html = env.new_string(&chapter.html)
-            .map_err(|e| EpubError::InvalidStructure(format!("Failed to create html string: {}", e)))?;
+            .map_err(|e| format!("Failed to create html string: {}", e))?;
         let base_url = env.new_string(&chapter.base_url)
-            .map_err(|e| EpubError::InvalidStructure(format!("Failed to create base_url string: {}", e)))?;
+            .map_err(|e| format!("Failed to create base_url string: {}", e))?;
 
         let obj = env.new_object(
-            chapter_class,
-            constructor,
-            &[JObject::from(id), JObject::from(href), JObject::from(title), JObject::from(html), JObject::from(base_url)],
+            &chapter_class,
+            "<init>",
+            &[
+                JValue::from(&id),
+                JValue::from(&href),
+                JValue::from(&title),
+                JValue::from(&html),
+                JValue::from(&base_url),
+            ],
         )
-        .map_err(|e| EpubError::InvalidStructure(format!("Failed to create EpubChapter object: {}", e)))?;
+        .map_err(|e| format!("Failed to create EpubChapter object: {}", e))?;
 
         Ok(obj.into_raw())
     })
@@ -228,6 +239,10 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubChapter(
 // ============================================================================
 
 /// Save reading progress
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`. `book_key` must be a
+/// valid `java.lang.String` reference.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_saveProgress(
     env: JNIEnv,
@@ -236,34 +251,38 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_saveProgress(
     chapter: jint,
     scroll_y: jint,
 ) -> jboolean {
-    crate::jni_fn_bool!(env, _class, {
+    crate::jni_fn_bool!(env, _class, |env| -> Result<jboolean, String> {
         let book_key_str = env.get_string(&book_key)
-            .map_err(|e| hbook_store::StoreError::InvalidKey(format!("Invalid book key: {}", e)))?
+            .map_err(|e| format!("Invalid book key: {}", e))?
             .to_string_lossy()
             .to_string();
 
         let progress = ReadingProgress { chapter, scroll_y };
 
         if let Some(store) = get_store() {
-            store.save_progress(&book_key_str, &progress)?;
+            store.save_progress(&book_key_str, &progress).map_err(|e| e.to_string())?;
             return Ok(1);
         }
 
         // Store not initialized - this is an error condition
-        Err(hbook_store::StoreError::NotInitialized)
+        Err(StoreError::NotInitialized.to_string())
     })
 }
 
 /// Get reading progress - returns chapter in high 32 bits, scroll in low 32 bits
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`. `book_key` must be a
+/// valid `java.lang.String` reference.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getProgress(
     env: JNIEnv,
     _class: JClass,
     book_key: JString,
 ) -> jlong {
-    crate::jni_fn_long!(env, _class, {
+    crate::jni_fn_long!(env, _class, |env| -> Result<jlong, String> {
         let book_key_str = env.get_string(&book_key)
-            .map_err(|e| hbook_store::StoreError::InvalidKey(format!("Invalid book key: {}", e)))?
+            .map_err(|e| format!("Invalid book key: {}", e))?
             .to_string_lossy()
             .to_string();
 
@@ -272,11 +291,15 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getProgress(
             return Ok(((progress.chapter as jlong) << 32) | (progress.scroll_y as jlong & 0xFFFFFFFF));
         }
 
-        Err(hbook_store::StoreError::NotInitialized)
+        Err(StoreError::NotInitialized.to_string())
     })
 }
 
 /// Save a mark (note, highlight, quote)
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`. `book_key`, `mark_type`,
+/// `text`, and `note` must be valid `java.lang.String` references.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_saveMark(
     env: JNIEnv,
@@ -287,19 +310,19 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_saveMark(
     note: JString,
     timestamp: jlong,
 ) -> jboolean {
-    crate::jni_fn_bool!(env, _class, {
+    crate::jni_fn_bool!(env, _class, |env| -> Result<jboolean, String> {
         let book_key_str = env.get_string(&book_key)
-            .map_err(|e| hbook_store::StoreError::InvalidKey(format!("Invalid book key: {}", e)))?
+            .map_err(|e| format!("Invalid book key: {}", e))?
             .to_string_lossy()
             .to_string();
 
         let type_str = env.get_string(&mark_type)
-            .map_err(|e| hbook_store::StoreError::InvalidKey(format!("Invalid mark type: {}", e)))?
+            .map_err(|e| format!("Invalid mark type: {}", e))?
             .to_string_lossy()
             .to_string();
 
         let text_str = env.get_string(&text)
-            .map_err(|e| hbook_store::StoreError::InvalidKey(format!("Invalid text: {}", e)))?
+            .map_err(|e| format!("Invalid text: {}", e))?
             .to_string_lossy()
             .to_string();
 
@@ -311,31 +334,35 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_saveMark(
             "Highlight" => MarkType::Highlight,
             "Note" => MarkType::Note,
             "Quote" => MarkType::Quote,
-            _ => return Err(hbook_store::StoreError::InvalidKey("Unknown mark type".to_string())),
+            _ => return Err("Unknown mark type".to_string()),
         };
 
         let mut mark = Mark::new(mark_type, text_str, if note_str.is_empty() { None } else { Some(note_str) });
         mark.timestamp = timestamp;
 
         if let Some(store) = get_store() {
-            store.save_mark(&book_key_str, &mark)?;
+            store.save_mark(&book_key_str, &mark).map_err(|e| e.to_string())?;
             return Ok(1);
         }
 
-        Err(hbook_store::StoreError::NotInitialized)
+        Err(StoreError::NotInitialized.to_string())
     })
 }
 
 /// Get marks as JSON string
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`. `book_key` must be a
+/// valid `java.lang.String` reference.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getMarks(
     env: JNIEnv,
     _class: JClass,
     book_key: JString,
 ) -> jstring {
-    crate::jni_fn_string!(env, _class, {
+    crate::jni_fn_string!(env, _class, |env| -> Result<jstring, String> {
         let book_key_str = env.get_string(&book_key)
-            .map_err(|e| hbook_store::StoreError::InvalidKey(format!("Invalid book key: {}", e)))?
+            .map_err(|e| format!("Invalid book key: {}", e))?
             .to_string_lossy()
             .to_string();
 
@@ -347,10 +374,10 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getMarks(
 
         // Serialize to JSON
         let json = serde_json::to_string(&marks)
-            .map_err(|e| hbook_store::StoreError::Serialization(e))?;
+            .map_err(|e| StoreError::Serialization(e).to_string())?;
 
         let jstring = env.new_string(json)
-            .map_err(|e| hbook_store::StoreError::InvalidKey(format!("Failed to create Java string: {}", e)))?;
+            .map_err(|e| format!("Failed to create Java string: {}", e))?;
 
         Ok(jstring.into_raw())
     })
@@ -361,6 +388,10 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getMarks(
 // ============================================================================
 
 /// Create quote layout and return JSON with line positions
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`. `text` must be a valid
+/// `java.lang.String` reference.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_createQuoteLayout(
     env: JNIEnv,
@@ -370,11 +401,11 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_createQuoteLayout(
     width: jint,
     height: jint,
     font_size: jint,
-    line_height: jfloat,
+    line_height: Jfloat,
 ) -> jstring {
-    crate::jni_fn_string!(env, _class, {
+    crate::jni_fn_string!(env, _class, |env| -> Result<jstring, String> {
         let text_str = env.get_string(&text)
-            .map_err(|e| hbook_quote::QuoteError::InvalidConfig(format!("Invalid text string: {}", e)))?
+            .map_err(|e| format!("Invalid text string: {}", e))?
             .to_string_lossy()
             .to_string();
 
@@ -395,14 +426,14 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_createQuoteLayout(
         config.line_height = line_height;
 
         let mut layout = QuoteLayout::new(config);
-        layout.wrap_text(&text_str)?;
+        layout.wrap_text(&text_str).map_err(|e| e.to_string())?;
 
         let render = layout.to_render_data();
         let json = serde_json::to_string(&render)
-            .map_err(|_| hbook_quote::QuoteError::InvalidConfig("JSON serialization failed".to_string()))?;
+            .map_err(|_| "JSON serialization failed".to_string())?;
 
         let jstring = env.new_string(json)
-            .map_err(|e| hbook_quote::QuoteError::InvalidConfig(format!("Failed to create Java string: {}", e)))?;
+            .map_err(|e| format!("Failed to create Java string: {}", e))?;
 
         Ok(jstring.into_raw())
     })
@@ -413,15 +444,29 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_createQuoteLayout(
 // ============================================================================
 
 /// JNI float type
-type jfloat = f32;
+type Jfloat = f32;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::ffi::CString;
+    use std::panic::{self, AssertUnwindSafe};
 
     #[test]
-    fn test_epub_handle_roundtrip() {
-        // This test would require JNI environment - skipped in pure Rust tests
+    fn test_panic_catch() {
+        let mut counter = 0;
+
+        // This should not panic
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            counter += 1;
+            Ok::<i32, String>(42)
+        }));
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), Ok(42));
+        assert_eq!(counter, 1);
+
+        // This should catch panic
+        let result = panic::catch_unwind(|| {
+            panic!("boom");
+        });
+        assert!(result.is_err());
     }
 }

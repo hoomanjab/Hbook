@@ -1,8 +1,8 @@
 //! JNI bindings for EPUB functionality
 
-use hbook_epub::{EpubBook, EpubChapter, EpubError};
-use jni::objects::{JClass, JObject, JString};
-use jni::sys::{jboolean, jint, jlong, jobject, jstring};
+use hbook_epub::{EpubBook, EpubError};
+use jni::objects::{JString, JValue};
+use jni::sys::{jint, jlong, jobject, jstring};
 use jni::JNIEnv;
 
 /// Opaque handle for EpubBook
@@ -86,13 +86,6 @@ pub fn get_chapter(
     let chapter_class = env.find_class("com/hooman/hbook/EpubChapter")
         .map_err(|e| EpubError::InvalidStructure(format!("EpubChapter class not found: {}", e)))?;
 
-    let constructor = env.get_method_id(
-        chapter_class,
-        "<init>",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-    )
-    .map_err(|e| EpubError::InvalidStructure(format!("EpubChapter constructor not found: {}", e)))?;
-
     let id = env.new_string(&chapter.id)
         .map_err(|e| EpubError::InvalidStructure(format!("Failed to create id string: {}", e)))?;
     let href = env.new_string(&chapter.href)
@@ -106,8 +99,14 @@ pub fn get_chapter(
 
     let obj = env.new_object(
         chapter_class,
-        constructor,
-        &[JObject::from(id), JObject::from(href), JObject::from(title), JObject::from(html), JObject::from(base_url)],
+        "<init>",
+        &[
+            JValue::from(&id),
+            JValue::from(&href),
+            JValue::from(&title),
+            JValue::from(&html),
+            JValue::from(&base_url),
+        ],
     )
     .map_err(|e| EpubError::InvalidStructure(format!("Failed to create EpubChapter object: {}", e)))?;
 
@@ -115,6 +114,4 @@ pub fn get_chapter(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-}
+mod tests {}

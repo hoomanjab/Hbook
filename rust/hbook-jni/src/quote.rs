@@ -1,10 +1,9 @@
 //! JNI bindings for Quote functionality
 
-use hbook_quote::{QuoteConfig, QuoteLayout, QuoteTheme, RenderedQuote};
-use jni::objects::{JClass, JString};
+use hbook_quote::{QuoteLayout, QuoteTheme};
+use jni::objects::JString;
 use jni::sys::{jfloat, jint, jstring};
 use jni::JNIEnv;
-use serde_json;
 
 /// Create quote layout and return JSON
 pub fn create_quote_layout(
@@ -51,6 +50,4 @@ pub fn create_quote_layout(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-}
+mod tests {}

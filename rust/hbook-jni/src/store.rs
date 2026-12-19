@@ -1,11 +1,10 @@
 //! JNI bindings for Store functionality
 
-use hbook_store::{AndroidStore, Mark, MarkType, ReadingProgress, StoreBackend};
-use jni::objects::{JClass, JString};
+use hbook_store::{Mark, MarkType, ReadingProgress, StoreBackend};
+use jni::objects::JString;
 use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 use crate::get_store;
-use serde_json;
 
 /// Save reading progress
 pub fn save_progress(
@@ -110,7 +109,7 @@ pub fn get_marks(
     };
 
     let json = serde_json::to_string(&marks)
-        .map_err(|e| hbook_store::StoreError::Serialization(e))?;
+        .map_err(hbook_store::StoreError::Serialization)?;
 
     let jstring = env.new_string(json)
         .map_err(|e| hbook_store::StoreError::InvalidKey(format!("Failed to create Java string: {}", e)))?;
@@ -119,6 +118,4 @@ pub fn get_marks(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-}
+mod tests {}

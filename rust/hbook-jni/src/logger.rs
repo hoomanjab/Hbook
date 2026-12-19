@@ -41,6 +41,3 @@ pub fn init_android_logger() {
         }
     }
 }
-
-/// Re-export log macros for convenience
-pub use log::{debug, error, info, trace, warn};
