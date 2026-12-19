@@ -77,11 +77,17 @@ jobs:
           cache: gradle
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
-          api-level: ${{ env.ANDROID_SDK_VERSION }}
-          ndk-version: ${{ env.NDK_VERSION }}
-          cmdline-tools-version: latest
+          packages: platform-tools
+
+      - name: Install Android platform and NDK
+        run: |
+          sdkmanager --install \
+            "platforms;android-${ANDROID_SDK_VERSION}" \
+            "build-tools;35.0.0" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Cache Gradle
         uses: actions/cache@v4
