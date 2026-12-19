@@ -38,11 +38,17 @@ impl std::ops::DerefMut for Manifest {
 /// OPF manifest item
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManifestItem {
+    /// Unique manifest item identifier
     pub id: String,
+    /// Path to the resource, relative to the OPF file
     pub href: String,
+    /// MIME media type of the resource
     pub media_type: String,
+    /// Space-separated EPUB 3 properties
     pub properties: Option<String>,
+    /// Fallback manifest item ID
     pub fallback: Option<String>,
+    /// Media overlay manifest item ID
     pub media_overlay: Option<String>,
 }
 

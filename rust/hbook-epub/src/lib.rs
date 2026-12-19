@@ -27,27 +27,12 @@
 //! ```
 
 #![forbid(unsafe_code)]
-#![warn(
-    missing_docs,
-    clippy::all,
-    clippy::pedantic,
-    clippy::nursery,
-    clippy::cargo
-)]
-#![allow(
-    clippy::module_name_repetitions,
-    clippy::missing_errors_doc,
-    clippy::missing_panics_doc
-)]
+#![warn(missing_docs)]
 
-use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use walkdir::WalkDir;
 use zip::ZipArchive;
-use percent_encoding;
 
 pub mod chapter;
 pub mod container;
@@ -64,24 +49,31 @@ pub use spine::Spine;
 /// Errors that can occur during EPUB processing
 #[derive(Debug, Error)]
 pub enum EpubError {
+    /// An underlying I/O operation failed.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// Reading or extracting the ZIP archive failed.
     #[error("ZIP archive error: {0}")]
     Zip(#[from] zip::result::ZipError),
 
+    /// XML parsing of the container or OPF document failed.
     #[error("XML parsing error: {0}")]
     Xml(#[from] xmltree::ParseError),
 
+    /// A path escaped the extraction directory (zip-slip protection).
     #[error("Path traversal attempt detected: {0}")]
     PathTraversal(String),
 
+    /// The EPUB structure is missing required elements or is malformed.
     #[error("Invalid EPUB structure: {0}")]
     InvalidStructure(String),
 
+    /// A required file was missing from the archive.
     #[error("Missing required file: {0}")]
     MissingFile(String),
 
+    /// Chapter content was not valid UTF-8.
     #[error("UTF-8 decoding error: {0}")]
     Utf8(#[from] std::str::Utf8Error),
 }
@@ -144,8 +136,7 @@ impl EpubBook {
             .ok_or_else(|| EpubError::InvalidStructure("No rootfile in container.xml".to_string()))?;
 
         let opf_path = extract_root.join(&rootfile.full_path);
-        let opf_path = fs::canonicalize(&opf_path)
-            .map_err(|e| EpubError::Io(e))?;
+        let opf_path = fs::canonicalize(&opf_path).map_err(EpubError::Io)?;
 
         // Verify OPF is within extraction root (path traversal check)
         let extract_root_canonical = fs::canonicalize(extract_root)?;
@@ -247,10 +238,33 @@ impl EpubBook {
 
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
+            let raw_name = entry.name().to_string();
+
+            // Reject percent-encoded traversal/absolute paths before extraction.
+            let decoded_name = percent_encoding::percent_decode_str(&raw_name)
+                .decode_utf8()
+                .map_err(|_| {
+                    EpubError::PathTraversal(format!(
+                        "ZIP entry {} has invalid encoded name",
+                        raw_name
+                    ))
+                })?;
+            let decoded_path = Path::new(decoded_name.as_ref());
+            if decoded_path.is_absolute()
+                || decoded_name.starts_with('/')
+                || decoded_name.starts_with('\\')
+                || decoded_name.split(['/', '\\']).any(|part| part == "..")
+            {
+                return Err(EpubError::PathTraversal(format!(
+                    "Unsafe EPUB path: {}",
+                    raw_name
+                )));
+            }
+
             let entry_path = entry.enclosed_name().ok_or_else(|| {
                 EpubError::PathTraversal(format!(
                     "ZIP entry {} has invalid path",
-                    entry.name()
+                    raw_name
                 ))
             })?;
 
@@ -325,14 +339,59 @@ impl EpubBook {
                     let closing_tag = format!("</{}>", &tag[1..3]);
                     if let Some(content_end) = html_lower[content_start..].find(&closing_tag) {
                         let heading_text = &html[content_start..content_start + content_end];
-                        // Strip any nested tags
-                        let clean = Self::strip_tags(heading_text);
+                        // Strip any nested tags, then decode XML/HTML entities.
+                        let clean = Self::decode_entities(&Self::strip_tags(heading_text));
                         return Some(clean.trim().to_string());
                     }
                 }
             }
         }
         None
+    }
+
+    /// Decode common XML/HTML named and numeric character entities
+    fn decode_entities(text: &str) -> String {
+        let mut result = String::with_capacity(text.len());
+        let mut rest = text;
+
+        while let Some(amp) = rest.find('&') {
+            result.push_str(&rest[..amp]);
+            let after = &rest[amp + 1..];
+
+            if let Some(semi) = after.find(';') {
+                let entity = &after[..semi];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => entity[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32),
+                    _ => None,
+                };
+
+                if let Some(ch) = decoded {
+                    result.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+
+            result.push('&');
+            rest = after;
+        }
+
+        result.push_str(rest);
+        result
     }
 
     /// Strip HTML tags from text

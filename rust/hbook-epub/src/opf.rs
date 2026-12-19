@@ -73,8 +73,11 @@ pub struct SpineItemRef {
 /// Guide reference (EPUB 2) or landmark (EPUB 3)
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuideReference {
+    /// Reference type (for example `cover` or `toc`)
     pub type_: String,
+    /// Human-readable title of the reference
     pub title: String,
+    /// Target href of the reference
     pub href: String,
 }
 
