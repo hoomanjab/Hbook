@@ -1313,7 +1313,7 @@ class MainActivity : AppCompatActivity() {
         themes.chunked(3).forEachIndexed { rowIndex, rowThemes ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                baselineAligned = false
+                setBaselineAligned(false)
             }
             rowThemes.forEachIndexed { colIndex, tileTheme ->
                 val selected = tileTheme.id == draft.id
