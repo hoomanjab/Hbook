@@ -1,10 +1,10 @@
 [package]
 name = "hbook-epub"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Safe Rust EPUB parsing library for Hbook"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/hooman/hbook"
+license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "hbook_epub"
@@ -14,7 +14,6 @@ crate-type = ["cdylib", "rlib"]
 zip = { workspace = true }
 xmltree = { workspace = true }
 thiserror = { workspace = true }
-walkdir = { workspace = true }
 encoding_rs = { workspace = true }
 log = { workspace = true }
 percent-encoding = { workspace = true }
@@ -24,12 +23,3 @@ tempfile = { workspace = true }
 proptest = { workspace = true }
 zip = { workspace = true }
 env_logger = { workspace = true }
-
-[profile.release]
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = true
-
-[profile.dev]
-debug = true

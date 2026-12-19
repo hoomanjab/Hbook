@@ -17,7 +17,6 @@ repository = "https://github.com/hooman/hbook"
 zip = "0.6"
 xmltree = "0.10"
 thiserror = "1.0"
-walkdir = "2.3"
 encoding_rs = "0.8"
 log = "0.4"
 env_logger = "0.11"
@@ -35,7 +34,6 @@ dirs = "5.0"
 [profile.release]
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 strip = true
 
 [profile.dev]

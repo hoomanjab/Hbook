@@ -1,10 +1,10 @@
 [package]
 name = "hbook-quote"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Quote card text layout and rendering for Hbook"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/hooman/hbook"
+license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "hbook_quote"
@@ -12,7 +12,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 thiserror = { workspace = true }
-textwrap = "0.16"
+textwrap = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
