@@ -20,15 +20,9 @@ android {
         }
     }
 
-    // Source sets for JNI libraries
-    sourceSets {
-        main {
-            jniLibs.srcDirs("src/main/jniLibs")
-        }
-    }
-
+    // JNI libraries are picked up from the default `src/main/jniLibs` directory.
     // Packaging options for native libraries
-    packagingOptions {
+    packaging {
         jniLibs {
             useLegacyPackaging = true
         }
