@@ -31,6 +31,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tempfile::TempDir;
 use thiserror::Error;
 use zip::ZipArchive;
 
@@ -82,7 +84,7 @@ pub enum EpubError {
 pub type Result<T> = std::result::Result<T, EpubError>;
 
 /// Represents a parsed EPUB book with metadata and chapters
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct EpubBook {
     /// Book title from OPF metadata
     pub title: String,
@@ -90,6 +92,17 @@ pub struct EpubBook {
     pub author: String,
     /// Ordered list of chapters from the spine
     pub chapters: Vec<EpubChapter>,
+    /// Extracted archive directory, retained for the book's lifetime so
+    /// chapter `base_url` resources (images, stylesheets) stay readable.
+    _extract_dir: Arc<TempDir>,
+}
+
+impl PartialEq for EpubBook {
+    fn eq(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.author == other.author
+            && self.chapters == other.chapters
+    }
 }
 
 impl EpubBook {
@@ -97,9 +110,10 @@ impl EpubBook {
     ///
     /// This function:
     /// 1. Extracts the EPUB to a temporary directory with path traversal checks
+    ///    (kept alive until the returned `EpubBook` is dropped)
     /// 2. Parses META-INF/container.xml to find the OPF file
     /// 3. Parses the OPF for metadata, manifest, and spine
-    /// 4. Extracts chapter HTML content in spine order
+    /// 4. Extracts chapter HTML content in spine order with `file:///` base URLs
     ///
     /// # Errors
     ///
@@ -118,8 +132,9 @@ impl EpubBook {
     pub fn open<P: AsRef<Path>>(epub_path: P) -> Result<Self> {
         let epub_path = epub_path.as_ref();
 
-        // Create a temporary extraction directory
-        let extract_dir = tempfile::tempdir()?;
+        // Create a temporary extraction directory; the returned book keeps it
+        // alive until it is dropped so relative resource URLs keep working.
+        let extract_dir = Arc::new(tempfile::tempdir()?);
         let extract_root = extract_dir.path();
 
         // Extract EPUB with path traversal protection
@@ -204,7 +219,7 @@ impl EpubBook {
             // Base URL for resource resolution (directory containing the chapter file)
             let base_url = chapter_path_canonical
                 .parent()
-                .map(|p| p.to_string_lossy().to_string())
+                .map(path_to_file_url)
                 .unwrap_or_default();
 
             chapters.push(EpubChapter {
@@ -226,6 +241,7 @@ impl EpubBook {
             title,
             author,
             chapters,
+            _extract_dir: extract_dir,
         })
     }
 
@@ -410,12 +426,59 @@ impl EpubBook {
     }
 }
 
+/// Characters that must be percent-encoded inside a `file://` URL path.
+const URL_PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'%');
+
+/// Convert a directory path into a `file:///.../` URL ending in a slash, so
+/// WebView-style base URLs resolve relative resources inside the directory.
+fn path_to_file_url(dir: &Path) -> String {
+    let raw_path = dir.to_string_lossy();
+    // Windows `fs::canonicalize` returns verbatim paths like `\\?\C:\...`;
+    // strip that prefix so the URL stays `file:///C:/.../`.
+    let cleaned = raw_path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(raw_path.as_ref());
+    let raw = cleaned.replace('\\', "/");
+    let normalized = if raw.starts_with('/') {
+        raw
+    } else {
+        format!("/{}", raw)
+    };
+    let trimmed = normalized.trim_end_matches('/');
+    let encoded = percent_encoding::utf8_percent_encode(trimmed, URL_PATH_ENCODE_SET);
+    format!("file://{}/", encoded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
     use zip::write::FileOptions;
     use zip::ZipWriter;
+
+    fn base_url_to_path(base_url: &str) -> PathBuf {
+        let raw = base_url.trim_start_matches("file://");
+        let decoded = percent_encoding::percent_decode_str(raw)
+            .decode_utf8()
+            .unwrap()
+            .into_owned();
+        // Windows drive URLs look like `file:///C:/...`; drop the URL slash.
+        if decoded.as_bytes().get(2) == Some(&b':') {
+            PathBuf::from(&decoded[1..])
+        } else {
+            PathBuf::from(decoded)
+        }
+    }
 
     fn create_test_epub() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -506,6 +569,52 @@ mod tests {
         assert_eq!(book.chapters[1].title, "Second Chapter");
         assert!(book.chapters[0].html.contains("Content of chapter 1"));
         assert!(book.chapters[1].html.contains("Content of chapter 2"));
+    }
+
+    #[test]
+    fn test_path_to_file_url_forms() {
+        assert_eq!(
+            path_to_file_url(Path::new("/data/books/a b/")),
+            "file:///data/books/a%20b/"
+        );
+        assert_eq!(
+            path_to_file_url(Path::new(r"C:\Users\a b\books")),
+            "file:///C:/Users/a%20b/books/"
+        );
+        assert_eq!(
+            path_to_file_url(Path::new(r"\\?\C:\Users\books")),
+            "file:///C:/Users/books/"
+        );
+    }
+
+    #[test]
+    fn test_chapter_base_url_is_live_file_url() {
+        let dir = create_test_epub();
+        let epub_path = dir.path().join("test.epub");
+
+        let book = EpubBook::open(&epub_path).unwrap();
+        let base_url = &book.chapters[0].base_url;
+
+        assert!(base_url.starts_with("file:///"), "unexpected base url: {}", base_url);
+        assert!(base_url.ends_with('/'), "base url must end with a slash: {}", base_url);
+        assert_eq!(book.chapters[0].base_url, book.chapters[1].base_url);
+
+        let extract_path = base_url_to_path(base_url);
+        assert!(extract_path.is_dir(), "extraction dir was removed: {}", extract_path.display());
+        assert!(extract_path.join("chapter1.xhtml").is_file());
+    }
+
+    #[test]
+    fn test_extraction_dir_removed_when_book_dropped() {
+        let dir = create_test_epub();
+        let epub_path = dir.path().join("test.epub");
+
+        let extract_path = {
+            let book = EpubBook::open(&epub_path).unwrap();
+            base_url_to_path(&book.chapters[0].base_url)
+        };
+
+        assert!(!extract_path.exists());
     }
 
     #[test]
