@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Fallback Ivory palette; the in-app themes come from ThemeTokens. -->
+    <color name="hbook_bg">#F6F1E5</color>
+    <color name="hbook_surface">#FCF8EF</color>
+    <color name="hbook_fg">#2B2823</color>
+    <color name="hbook_muted">#6B6255</color>
+    <color name="hbook_accent">#875332</color>
+    <color name="hbook_on_accent">#FFFFFF</color>
+    <color name="hbook_border">#DCD2C0</color>
+    <color name="hbook_tint">#E9DED0</color>
+</resources>
