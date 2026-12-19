@@ -40,7 +40,7 @@ static ANDROID_STORE: OnceCell<AndroidStore> = OnceCell::new();
 /// # Safety
 /// Must be called from the JVM with a valid `JNIEnv` for the current thread.
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_initStore(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeInitStore(
     _env: JNIEnv,
     _class: JClass,
 ) {
@@ -72,7 +72,7 @@ pub type EpubBookHandle = *mut EpubBook;
 /// Must be called from the JVM with a valid `JNIEnv`; `path` must be a valid
 /// `java.lang.String` reference.
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_openEpub(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeOpenEpub(
     env: JNIEnv,
     _class: JClass,
     path: JString,
@@ -93,10 +93,10 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_openEpub(
 ///
 /// # Safety
 /// Must be called from the JVM with a valid `JNIEnv`. `handle` must be 0 or a
-/// live handle returned by [`Java_com_hooman_hbook_HbookJni_openEpub`] that has
+/// live handle returned by [`Java_com_hooman_hbook_HbookJni_nativeOpenEpub`] that has
 /// not already been freed.
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_freeEpub(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeFreeEpub(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -113,9 +113,9 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_freeEpub(
 ///
 /// # Safety
 /// Must be called from the JVM with a valid `JNIEnv`. `handle` must be 0 or a
-/// live handle returned by [`Java_com_hooman_hbook_HbookJni_openEpub`].
+/// live handle returned by [`Java_com_hooman_hbook_HbookJni_nativeOpenEpub`].
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubTitle(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeGetEpubTitle(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -136,9 +136,9 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubTitle(
 ///
 /// # Safety
 /// Must be called from the JVM with a valid `JNIEnv`. `handle` must be 0 or a
-/// live handle returned by [`Java_com_hooman_hbook_HbookJni_openEpub`].
+/// live handle returned by [`Java_com_hooman_hbook_HbookJni_nativeOpenEpub`].
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubAuthor(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeGetEpubAuthor(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -159,9 +159,9 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubAuthor(
 ///
 /// # Safety
 /// Must be called from the JVM with a valid `JNIEnv`. `handle` must be 0 or a
-/// live handle returned by [`Java_com_hooman_hbook_HbookJni_openEpub`].
+/// live handle returned by [`Java_com_hooman_hbook_HbookJni_nativeOpenEpub`].
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubChapterCount(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeGetEpubChapterCount(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -180,9 +180,9 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubChapterCount
 ///
 /// # Safety
 /// Must be called from the JVM with a valid `JNIEnv`. `handle` must be 0 or a
-/// live handle returned by [`Java_com_hooman_hbook_HbookJni_openEpub`].
+/// live handle returned by [`Java_com_hooman_hbook_HbookJni_nativeOpenEpub`].
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubChapter(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeGetEpubChapter(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -244,7 +244,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getEpubChapter(
 /// Must be called from the JVM with a valid `JNIEnv`. `book_key` must be a
 /// valid `java.lang.String` reference.
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_saveProgress(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeSaveProgress(
     env: JNIEnv,
     _class: JClass,
     book_key: JString,
@@ -275,7 +275,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_saveProgress(
 /// Must be called from the JVM with a valid `JNIEnv`. `book_key` must be a
 /// valid `java.lang.String` reference.
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getProgress(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeGetProgress(
     env: JNIEnv,
     _class: JClass,
     book_key: JString,
@@ -301,7 +301,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getProgress(
 /// Must be called from the JVM with a valid `JNIEnv`. `book_key`, `mark_type`,
 /// `text`, and `note` must be valid `java.lang.String` references.
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_saveMark(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeSaveMark(
     env: JNIEnv,
     _class: JClass,
     book_key: JString,
@@ -355,7 +355,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_saveMark(
 /// Must be called from the JVM with a valid `JNIEnv`. `book_key` must be a
 /// valid `java.lang.String` reference.
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getMarks(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeGetMarks(
     env: JNIEnv,
     _class: JClass,
     book_key: JString,
@@ -393,7 +393,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_getMarks(
 /// Must be called from the JVM with a valid `JNIEnv`. `text` must be a valid
 /// `java.lang.String` reference.
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_createQuoteLayout(
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeCreateQuoteLayout(
     env: JNIEnv,
     _class: JClass,
     text: JString,

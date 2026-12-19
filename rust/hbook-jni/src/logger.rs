@@ -12,7 +12,7 @@ static LOGGER_INIT: Once = Once::new();
 /// Initialize the Android logger.
 ///
 /// This should be called once during library initialization (e.g., from
-/// `Java_com_hooman_hbook_HbookJni_initStore`).
+/// `Java_com_hooman_hbook_HbookJni_nativeInitStore`).
 /// Safe to call multiple times; subsequent calls are no-ops.
 pub fn init_android_logger() {
     #[cfg(target_os = "android")]

@@ -178,6 +178,7 @@ class HbookJni {
             }
         }
 
+        @JvmStatic
         private external fun nativeInitStore()
     }
 
