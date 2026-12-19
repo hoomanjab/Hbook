@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hbook review board</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: #0d0e0f; color: #d7d7d2; font: 12px/1.4 system-ui, sans-serif; }
+    .board { display: grid; gap: 12px; padding: 12px; align-items: start; }
+    .cell { display: flex; flex-direction: column; gap: 4px; }
+    .caption { font-size: 11px; color: #a8a8a0; letter-spacing: .2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .frame { overflow: hidden; border-radius: 6px; background: #000; flex: none; }
+    .frame img { display: block; width: 390px; height: 844px; transform-origin: top left; }
+    #status { position: fixed; right: 8px; bottom: 8px; background: #222; padding: 2px 6px; border-radius: 4px; display: none; }
+  </style>
+</head>
+<body>
+  <div id="board" class="board"></div>
+  <script>
+    const ALL_SCREENS = ["library-empty","library-book","loading","reader","reader-immersive","reader-rtl","contents","appearance","notes","notes-empty","selection","note-dialog","menu","quote-preview","quote-rtl","error"];
+    const p = new URLSearchParams(location.search);
+    const themes = (p.get("themes") || "ivory,night").split(",").filter(Boolean);
+    const screens = (p.get("screens") || ALL_SCREENS.join(",")).split(",").filter(Boolean);
+    const scale = parseFloat(p.get("scale") || "0.42");
+    const cols = parseInt(p.get("cols") || "4", 10);
+    const board = document.getElementById("board");
+    board.style.gridTemplateColumns = `repeat(${cols}, ${Math.round(390 * scale)}px)`;
+    let pending = 0;
+    for (const s of screens) {
+      for (const t of themes) {
+        const cell = document.createElement("div");
+        cell.className = "cell";
+        const cap = document.createElement("div");
+        cap.className = "caption";
+        cap.textContent = `${s} · ${t}`;
+        const frame = document.createElement("div");
+        frame.className = "frame";
+        frame.style.width = `${Math.round(390 * scale)}px`;
+        frame.style.height = `${Math.round(844 * scale)}px`;
+        const img = document.createElement("img");
+        img.src = `shots/${t}/${s}.png`;
+        img.style.transform = `scale(${scale})`;
+        img.onload = img.onerror = () => { pending--; if (pending === 0) window.BOARD_READY = true; };
+        frame.appendChild(img);
+        cell.append(cap, frame);
+        board.appendChild(cell);
+        pending++;
+      }
+    }
+    if (pending === 0) window.BOARD_READY = true;
+  </script>
+</body>
+</html>
