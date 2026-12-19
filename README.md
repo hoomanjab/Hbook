@@ -1,16 +1,36 @@
 # Hbook
 
-Native Kotlin Android EPUB reader foundation. Current implementation includes EPUB ZIP extraction with path traversal checks, OPF spine parsing, multi-chapter navigation, WebView chapter rendering with local resource base URLs, local reading-position persistence, paper themes, font-size and line-spacing controls, note/highlight storage, text-selection actions, and a generated quote-card PNG share flow.
+Native Android EPUB reader built on a safe Rust core with a Kotlin UI.
+
+## Architecture
+
+- **Rust core** (`rust/`): `hbook-epub` (ZIP extraction, OPF spine parsing), `hbook-store` (progress and mark persistence), `hbook-quote` (quote-card layout), and `hbook-jni` (JNI bridge). Domain crates are `#![forbid(unsafe_code)]`; host tests run with `cargo test`.
+- **Kotlin UI** (`app/`): edge-to-edge library and reader screens, overlay sheets (appearance, contents, notes, selection, note editor, menu, quote preview), generated quote-card PNG sharing, RTL support, and TalkBack focus handling.
+- **Design system** (`design-system/`): `tokens.json` is the single source of truth; `build_tokens.py` generates `ThemeTokens.kt` and `preview/tokens.css`, verifies WCAG AA contrast for all six paper themes (Ivory, White, Night, Moss, Rose, Petrol), and drives the HTML preview harness used for reference screenshots.
 
 ## Build
 
-Open in Android Studio (JDK 17, Android SDK 35) or run `gradle assembleDebug`. Github Actions builds a debug APK on pushes to `main`.
+Host-side Rust checks only (no Android toolchain needed):
 
-## Known limitations in this milestone
+```sh
+cd rust
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+cargo doc --workspace --no-deps --document-private-items
+```
 
-- EPUB navigation currently follows OPF spine order; EPUB3 nav/NCX labels are not yet parsed.
-- Pagination is continuous WebView scrolling, not fixed-layout page turns.
-- Mark records are stored locally, but highlights are not yet painted back into the XHTML after reopening.
-- The quote renderer currently uses a single-line text draw per wrapped line and needs full Persian shaping/layout validation on-device.
-- Custom font binaries were not bundled because the referenced ZIP attachments were not available to this build session.
-- This source has not yet passed an Android Gradle build or device test; CI is configured to perform the first build.
+Android builds run **only in GitHub Actions** (`.github/workflows/ci.yml`), which compiles the 4-ABI JNI libraries and uploads debug and unsigned release APKs. Per `AGENTS.md`, no Android SDK/NDK/Gradle/Java toolchain is installed or run locally.
+
+Regenerate design tokens after editing `design-system/tokens.json`:
+
+```sh
+python design-system/build_tokens.py          # regenerate
+python design-system/build_tokens.py --check  # verify sync + contrast
+```
+
+## Known limitations
+
+- On-device validation is still pending for TalkBack behavior, Persian shaping and quote-card rendering, system font scale/IME/cutout handling, and real EPUB rendering in the WebView.
+- EPUB navigation follows OPF spine order; EPUB3 nav/NCX labels are not parsed yet, and pagination is continuous WebView scrolling.
+- The legacy Kotlin reader path is still the active runtime path; the Rust core is compiled, tested, and ready for the parity switch.
