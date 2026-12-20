@@ -44,20 +44,22 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeInitStore(
     env: JNIEnv,
     _class: JClass,
 ) {
-    // Initialize Android logger first
-    init_android_logger();
-
     // Initialize the store, wiring SharedPreferences callbacks through JNI.
-    let store = match env.get_java_vm() {
-        Ok(vm) => AndroidStore::with_bridge(std::sync::Arc::new(store::KotlinStoreBridge::new(vm))),
-        Err(e) => {
-            log::warn!("JNI bridge unavailable, using in-memory store fallback: {}", e);
-            AndroidStore::new()
-        }
-    };
-    let _ = ANDROID_STORE.set(store);
+    crate::jni_fn_void!(env, _class, |env| -> Result<(), String> {
+        init_android_logger();
 
-    log::info!("Hbook JNI initialized");
+        let store = match env.get_java_vm() {
+            Ok(vm) => AndroidStore::with_bridge(std::sync::Arc::new(store::KotlinStoreBridge::new(vm))),
+            Err(e) => {
+                log::warn!("JNI bridge unavailable, using in-memory store fallback: {}", e);
+                AndroidStore::new()
+            }
+        };
+        let _ = ANDROID_STORE.set(store);
+
+        log::info!("Hbook JNI initialized");
+        Ok(())
+    });
 }
 
 /// Get the global Android store instance

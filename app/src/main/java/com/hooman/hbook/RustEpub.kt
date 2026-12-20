@@ -19,25 +19,8 @@ import java.io.File
 object RustEpub {
     private const val TAG = "HbookRustEpub"
 
-    @Volatile
-    private var nativeReady = false
-
-    private fun ensureNative(context: Context): Boolean {
-        if (nativeReady) return true
-        synchronized(this) {
-            if (nativeReady) return true
-            try {
-                HbookJni.init(context.applicationContext)
-                nativeReady = true
-            } catch (t: Throwable) {
-                Log.w(TAG, "Rust core unavailable", t)
-            }
-        }
-        return nativeReady
-    }
-
     fun open(context: Context, uri: Uri): EpubBook {
-        require(ensureNative(context)) { "Rust core unavailable" }
+        require(RustCore.ensure(context)) { "Rust core unavailable" }
         val root = File(
             context.cacheDir,
             "books/${uri.lastPathSegment?.hashCode() ?: System.currentTimeMillis()}"
