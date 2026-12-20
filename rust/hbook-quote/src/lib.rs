@@ -22,19 +22,22 @@
 //!         padding: 115.0,
 //!         line_height: 66.0,
 //!         max_lines: 12,
+//!         max_chars_per_line: 45,
 //!         text_style: TextStyle {
 //!             font_size: 48.0,
 //!             font_family: "serif".to_string(),
 //!             color: 0xFF302D28, // ARGB
+//!             bold: false,
+//!             italic: false,
 //!         },
 //!         background_color: 0xFFF6F1E5,
 //!     };
 //!
-//!     let layout = QuoteLayout::new(config);
+//!     let mut layout = QuoteLayout::new(config);
 //!     let lines = layout.wrap_text("Your quote text goes here. It can be quite long and will be wrapped automatically.");
 //!
 //!     for line in lines {
-//!         println!("{}", line);
+//!         println!("{:?}", line);
 //!     }
 //! }
 //! ```

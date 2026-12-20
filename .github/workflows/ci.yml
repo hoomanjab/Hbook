@@ -52,6 +52,9 @@ jobs:
       - name: Run cargo test (workspace)
         run: cargo test --workspace --all-targets
 
+      - name: Run cargo doc tests (workspace)
+        run: cargo test --workspace --doc
+
       - name: Run cargo doc (workspace)
         run: cargo doc --workspace --no-deps --document-private-items
 
