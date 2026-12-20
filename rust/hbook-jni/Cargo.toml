@@ -18,12 +18,13 @@ jni = { workspace = true }
 thiserror = { workspace = true }
 once_cell = { workspace = true }
 log = { workspace = true }
-android_logger = { version = "0.15", optional = true }
 serde_json = { workspace = true }
-env_logger = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-android_logger = { version = "0.15" }
+android_logger = { version = "0.15", default-features = false }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+env_logger = { workspace = true }
 
 [dev-dependencies]
 jni = { workspace = true }

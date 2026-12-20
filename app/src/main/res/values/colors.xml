@@ -9,4 +9,5 @@
     <color name="hbook_on_accent">#FFFFFF</color>
     <color name="hbook_border">#DCD2C0</color>
     <color name="hbook_tint">#E9DED0</color>
+    <color name="hbook_icon_background">#F6F1E5</color>
 </resources>

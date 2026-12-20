@@ -11,8 +11,8 @@ android {
         applicationId = "com.hooman.hbook"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "1.0.0"
 
         // JNI library configuration
         ndk {
@@ -28,10 +28,24 @@ android {
         }
     }
 
+    val releaseKeystorePath = System.getenv("HBOOK_KEYSTORE_FILE")
+    signingConfigs {
+        if (releaseKeystorePath != null && releaseKeystorePath.isNotBlank() && file(releaseKeystorePath).exists()) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = System.getenv("HBOOK_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("HBOOK_KEY_ALIAS") ?: "hbook"
+                keyPassword = System.getenv("HBOOK_KEY_PASSWORD") ?: System.getenv("HBOOK_KEYSTORE_PASSWORD")
+                storeType = "PKCS12"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 
@@ -47,7 +61,6 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
-    implementation("com.google.code.gson:gson:2.11.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
 }

@@ -7,6 +7,19 @@ use std::sync::{Arc, RwLock};
 
 use crate::{Mark, ReadingProgress, Result, StoreBackend, StoreError, StoreConfig};
 
+#[cfg(not(target_os = "android"))]
+fn default_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("hbook")
+}
+
+/// Android builds persist through the JNI store bridge, never the desktop file store.
+#[cfg(target_os = "android")]
+fn default_data_dir() -> PathBuf {
+    PathBuf::from(".").join("hbook")
+}
+
 /// File-based store backend using JSON files
 #[derive(Debug)]
 pub struct FileStore {
@@ -26,11 +39,7 @@ struct FileStoreCache {
 impl FileStore {
     /// Create a new file store with the given configuration
     pub fn new(config: StoreConfig) -> Result<Self> {
-        let data_dir = config.data_dir.unwrap_or_else(|| {
-            dirs::data_local_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("hbook")
-        });
+        let data_dir = config.data_dir.unwrap_or_else(default_data_dir);
 
         fs::create_dir_all(&data_dir)?;
 
