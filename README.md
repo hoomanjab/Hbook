@@ -22,11 +22,21 @@ cargo doc --workspace --no-deps --document-private-items
 
 Android builds run **only in GitHub Actions** (`.github/workflows/ci.yml`), which compiles the 4-ABI JNI libraries and uploads debug and unsigned release APKs. Per `AGENTS.md`, no Android SDK/NDK/Gradle/Java toolchain is installed or run locally.
 
+Signed release APKs are built and published to [GitHub Releases](https://github.com/hoomanjab/Hbook/releases) by `.github/workflows/release.yml` when a `v*` tag is pushed (or via manual dispatch). Signing uses the `HBOOK_KEYSTORE_BASE64`, `HBOOK_KEYSTORE_PASSWORD`, `HBOOK_KEY_ALIAS`, and `HBOOK_KEY_PASSWORD` repository secrets; without them local/CI release builds stay unsigned.
+
 Regenerate design tokens after editing `design-system/tokens.json`:
 
 ```sh
 python design-system/build_tokens.py          # regenerate
 python design-system/build_tokens.py --check  # verify sync + contrast
+```
+
+## License
+
+Hbook's own source code is licensed under the [MIT License](LICENSE). Third-party components bundled in the Android app are listed with their license texts in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and in the in-app **More → Open source licenses** sheet. Regenerate the notices after changing Rust dependencies:
+
+```sh
+python scripts/generate_third_party_notices.py
 ```
 
 ## Known limitations

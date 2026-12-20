@@ -2194,13 +2194,45 @@ class MainActivity : AppCompatActivity() {
             },
             Triple(R.drawable.ic_book, "Back to library") {
                 dismissSheet { buildHome() }
-            }
+            },
+            Triple(R.drawable.ic_info, "Open source licenses") {
+                dismissSheet { showLicensesSheet() }
+            },
         )
         body.addView(
             actionRows(t, actions),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         showSheet(t, "More", b.title, bodyContent = body)
+    }
+
+    private fun showLicensesSheet() {
+        val t = appliedTheme()
+        val notices = try {
+            assets.open("third_party_notices.txt").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (_: Exception) {
+            "Third-party license information is unavailable."
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        body.addView(
+            hbText(
+                "Hbook is released under the MIT License. Open-source components bundled with the app are listed below.",
+                13f, t.muted, HbookType.sans, 0f, 1.3f
+            ).apply {
+                setPadding(0, 0, 0, dp(12))
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        body.addView(
+            hbText(notices, 11.5f, t.fg, HbookType.sans, 0f, 1.35f).apply {
+                setTextIsSelectable(true)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        showSheet(t, "Open source licenses", bodyContent = body)
     }
 
     private fun showErrorSheet() {
