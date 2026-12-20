@@ -7,6 +7,7 @@ license files shipped by each crate in the local cargo registry, and writes:
 
   - THIRD-PARTY-NOTICES.md
   - app/src/main/assets/third_party_notices.txt (shown in the in-app licenses sheet)
+  - CREDITS.md (Rust crate table kept in sync between marker comments)
 
 Run from the repository root (cargo must be on PATH):
 
@@ -25,6 +26,9 @@ ROOT = Path(__file__).resolve().parent.parent
 RUST_DIR = ROOT / "rust"
 MD_OUT = ROOT / "THIRD-PARTY-NOTICES.md"
 ASSET_OUT = ROOT / "app" / "src" / "main" / "assets" / "third_party_notices.txt"
+CREDITS_OUT = ROOT / "CREDITS.md"
+CREDITS_BEGIN = "<!-- BEGIN RUST CRATE TABLE -->"
+CREDITS_END = "<!-- END RUST CRATE TABLE -->"
 ANDROID_TARGET = "aarch64-linux-android"
 
 ANDROID_COMPONENTS = [
@@ -142,6 +146,38 @@ def find_license_files(pkg: dict) -> list[Path]:
 
 def normalize(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def update_credits(crate_entries: list[dict]) -> bool:
+    if not CREDITS_OUT.is_file():
+        return False
+    text = CREDITS_OUT.read_text(encoding="utf-8").replace("\r\n", "\n")
+    start = text.find(CREDITS_BEGIN)
+    end = text.find(CREDITS_END)
+    if start == -1 or end == -1 or end < start:
+        sys.stderr.write("warning: CREDITS.md rust crate markers not found; skipped\n")
+        return False
+    block = [
+        CREDITS_BEGIN,
+        "## Rust crates bundled in `libhbook_jni.so` (Android)",
+        "",
+        f"The {len(crate_entries)} crates below are compiled into the Android JNI library. "
+        "License texts are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and "
+        "`app/src/main/assets/third_party_notices.txt`.",
+        "",
+        "| Crate | Version | License | Repository |",
+        "| --- | --- | --- | --- |",
+    ]
+    for entry in crate_entries:
+        block.append(
+            f"| {entry['name']} | {entry['version']} | {entry['license']} | {entry['repository']} |"
+        )
+    block.append(CREDITS_END)
+    updated = text[:start] + "\n".join(block) + text[end + len(CREDITS_END):]
+    if updated != text:
+        CREDITS_OUT.write_text(updated, encoding="utf-8", newline="\n")
+        return True
+    return False
 
 
 def main() -> None:
@@ -299,11 +335,14 @@ def main() -> None:
     MD_OUT.write_text("\n".join(md_lines), encoding="utf-8", newline="\n")
     ASSET_OUT.parent.mkdir(parents=True, exist_ok=True)
     ASSET_OUT.write_text("\n".join(txt_lines), encoding="utf-8", newline="\n")
+    credits_changed = update_credits(crate_entries)
 
     print(f"Rust crates: {len(crate_entries)}")
     print(f"Unique license texts: {len(unique_texts)}")
     print(f"Wrote {MD_OUT.relative_to(ROOT)} ({MD_OUT.stat().st_size} bytes)")
     print(f"Wrote {ASSET_OUT.relative_to(ROOT)} ({ASSET_OUT.stat().st_size} bytes)")
+    if credits_changed:
+        print(f"Updated {CREDITS_OUT.relative_to(ROOT)}")
     if missing:
         print(f"WARNING: {len(missing)} crates have no license file on disk:")
         for item in missing:

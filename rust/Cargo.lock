@@ -451,12 +451,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hbook-formats"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "log",
+ "tempfile",
+ "thiserror",
+ "xmltree",
+ "zip",
+]
+
+[[package]]
 name = "hbook-jni"
 version = "0.1.0"
 dependencies = [
  "android_logger",
  "env_logger",
  "hbook-epub",
+ "hbook-formats",
  "hbook-quote",
  "hbook-store",
  "jni",
@@ -464,7 +477,9 @@ dependencies = [
  "once_cell",
  "proptest",
  "serde_json",
+ "tempfile",
  "thiserror",
+ "zip",
 ]
 
 [[package]]

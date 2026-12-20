@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
 
 permissions:
   contents: write
@@ -146,11 +146,11 @@ jobs:
         run: |
           ASSET="dist/Hbook-${RELEASE_TAG}.apk"
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$ASSET" THIRD-PARTY-NOTICES.md --clobber
+            gh release upload "$RELEASE_TAG" "$ASSET" THIRD-PARTY-NOTICES.md CREDITS.md --clobber
           elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            gh release create "$RELEASE_TAG" "$ASSET" THIRD-PARTY-NOTICES.md \
+            gh release create "$RELEASE_TAG" "$ASSET" THIRD-PARTY-NOTICES.md CREDITS.md \
               --title "Hbook ${RELEASE_TAG}" --generate-notes --verify-tag
           else
-            gh release create "$RELEASE_TAG" "$ASSET" THIRD-PARTY-NOTICES.md \
+            gh release create "$RELEASE_TAG" "$ASSET" THIRD-PARTY-NOTICES.md CREDITS.md \
               --title "Hbook ${RELEASE_TAG}" --generate-notes --target "$GITHUB_SHA"
           fi
