@@ -21,12 +21,14 @@ use jni::JNIEnv;
 use once_cell::sync::OnceCell;
 
 mod epub;
+mod formats;
 mod store;
 mod quote;
 mod panic;
 mod logger;
 
 pub use epub::*;
+pub use formats::open_book_in;
 pub use store::*;
 pub use quote::*;
 pub use logger::init_android_logger;
@@ -126,6 +128,44 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeOpenEpubIn(
         let book = EpubBook::open_in(&path_str, &dir_str).map_err(|e| e.to_string())?;
         let boxed = Box::new(book);
         Ok(Box::into_raw(boxed) as jlong)
+    })
+}
+
+/// Open any supported reflowable ebook file, extracting into a caller-owned
+/// directory, and return an `EpubBook` handle.
+///
+/// Format detection and parsing are delegated to [`open_book_in`]: EPUB is
+/// handled by `hbook-epub`, while MOBI/AZW/AZW3/PRC, FB2/FBZ, plain text/MD,
+/// and CBZ are parsed by `hbook-formats` and converted to the same handle
+/// type, so the existing `nativeGetEpub*` and `nativeFreeEpub` functions work
+/// unchanged. PDF is rejected here because Android renders it with the
+/// platform `PdfRenderer`.
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`; `path` and `extract_dir`
+/// must be valid `java.lang.String` references.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeOpenBookIn(
+    env: JNIEnv,
+    _class: JClass,
+    path: JString,
+    extract_dir: JString,
+) -> jlong {
+    crate::jni_fn_long!(env, _class, |env| -> Result<jlong, String> {
+        let path_str = env.get_string(&path)
+            .map_err(|e| format!("Invalid path string: {}", e))?
+            .to_string_lossy()
+            .to_string();
+        let dir_str = env.get_string(&extract_dir)
+            .map_err(|e| format!("Invalid extract directory string: {}", e))?
+            .to_string_lossy()
+            .to_string();
+
+        let book = open_book_in(
+            std::path::Path::new(&path_str),
+            std::path::Path::new(&dir_str),
+        )?;
+        Ok(Box::into_raw(Box::new(book)) as jlong)
     })
 }
 
