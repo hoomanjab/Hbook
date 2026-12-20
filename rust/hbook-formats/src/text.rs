@@ -11,6 +11,9 @@ use crate::{file_stem_title, prepare_extract_dir, FormatError, ParsedBook, Parse
 /// Maximum number of characters placed in one generated text chapter.
 const MAX_TEXT_CHAPTER_CHARS: usize = 150_000;
 
+/// Maximum file size accepted for `open_text`, in bytes.
+const MAX_TEXT_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
 /// Generated chapter content before wrapping into a full XHTML document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TextChapter {
@@ -420,6 +423,13 @@ pub(crate) fn build_text_book(
 /// Open a plain text or Markdown file.
 pub fn open_text(path: &Path, extract_dir: &Path) -> Result<ParsedBook, FormatError> {
     let base_dir = prepare_extract_dir(extract_dir)?;
+    let file_size = fs::metadata(path)?.len();
+    if file_size > MAX_TEXT_FILE_BYTES {
+        return Err(FormatError::InvalidFormat(format!(
+            "text file is too large ({} bytes, limit {})",
+            file_size, MAX_TEXT_FILE_BYTES
+        )));
+    }
     let bytes = fs::read(path)?;
     if bytes.is_empty() {
         return Err(FormatError::NoContent("text file is empty".to_string()));

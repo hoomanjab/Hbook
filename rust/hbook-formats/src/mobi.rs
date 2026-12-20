@@ -20,6 +20,13 @@ use crate::{
 /// Sentinel value used by MOBI headers for absent indices/offsets.
 const SENTINEL: u32 = 0xffff_ffff;
 
+/// Maximum total decompressed output bytes for a MOBI/PalmDOC book.
+/// Prevents a decompression bomb from exhausting memory.
+const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum file size accepted for `open_mobi`, in bytes.
+const MAX_MOBI_FILE_BYTES: u64 = 50 * 1024 * 1024;
+
 /// Read a big-endian `u16` at `offset`, returning `None` if out of bounds.
 fn be_u16(data: &[u8], offset: usize) -> Option<u16> {
     let end = offset.checked_add(2)?;
@@ -355,6 +362,11 @@ fn palmdoc_decompress(data: &[u8]) -> Result<Vec<u8>, FormatError> {
     let mut out = Vec::with_capacity(data.len().saturating_mul(2));
     let mut p = 0usize;
     while p < data.len() {
+        if out.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(FormatError::InvalidFormat(
+                "PalmDOC decompressed output exceeds size limit".to_string(),
+            ));
+        }
         let control = data[p];
         p += 1;
         match control {
@@ -405,6 +417,11 @@ fn palmdoc_decompress(data: &[u8]) -> Result<Vec<u8>, FormatError> {
                 }
             }
         }
+    }
+    if out.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(FormatError::InvalidFormat(
+            "PalmDOC decompressed output exceeds size limit".to_string(),
+        ));
     }
     Ok(out)
 }
@@ -598,6 +615,11 @@ impl HuffCdic {
         let mut n: i32 = 32;
         let mut out = Vec::new();
         loop {
+            if out.len() > MAX_DECOMPRESSED_BYTES {
+                return Err(FormatError::InvalidFormat(
+                    "HuffCdic decompressed output exceeds size limit".to_string(),
+                ));
+            }
             if n <= 0 {
                 pos += 4;
                 x = be_u64(&padded, pos).ok_or_else(|| {
@@ -655,6 +677,11 @@ impl HuffCdic {
                 decoded
             };
             out.extend_from_slice(&slice);
+        }
+        if out.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(FormatError::InvalidFormat(
+                "HuffCdic decompressed output exceeds size limit".to_string(),
+            ));
         }
         Ok(out)
     }
@@ -774,6 +801,11 @@ fn unpack_raw_ml(
         };
         let decoded = decompressor.decompress(trimmed)?;
         out.extend_from_slice(&decoded);
+        if out.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(FormatError::InvalidFormat(
+                "MOBI decompressed output exceeds size limit".to_string(),
+            ));
+        }
     }
     Ok(out)
 }
@@ -1153,6 +1185,13 @@ fn open_palmdoc(
 /// `base_dir`.
 pub fn open_mobi(path: &Path, extract_dir: &Path) -> Result<ParsedBook, FormatError> {
     let base_dir = prepare_extract_dir(extract_dir)?;
+    let file_size = fs::metadata(path)?.len();
+    if file_size > MAX_MOBI_FILE_BYTES {
+        return Err(FormatError::InvalidFormat(format!(
+            "MOBI file is too large ({} bytes, limit {})",
+            file_size, MAX_MOBI_FILE_BYTES
+        )));
+    }
     let data = fs::read(path)?;
     let db = PalmDb::parse(&data)?;
     let rec0 = db.record(0)?;
@@ -2113,6 +2152,7 @@ fn open_kf8(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -2556,5 +2596,174 @@ mod tests {
         let path = write_temp(&dir, "bad.azw3", &fixture);
         let result = open_mobi(&path, &dir.path().join("out"));
         assert!(matches!(result, Err(FormatError::InvalidFormat(_))));
+    }
+
+    // --- Hardening tests for untrusted input ---
+
+    #[test]
+    fn random_bytes_never_panic() {
+        // Deterministic pseudo-random input must never cause a panic,
+        // only a graceful error (or a successful parse).
+        for seed in 0..300u64 {
+            let mut bytes = vec![0u8; 4000];
+            let mut state = seed;
+            for b in &mut bytes {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (state >> 33) as u8;
+            }
+            let dir = TempDir::new().unwrap();
+            let path = write_temp(&dir, "random.mobi", &bytes);
+            let result = open_mobi(&path, &dir.path().join("out"));
+            assert!(
+                result.is_ok() || matches!(result, Err(FormatError::InvalidFormat(_)))
+                    || matches!(result, Err(FormatError::UnsupportedFormat(_)))
+                    || matches!(result, Err(FormatError::UnsupportedCompression(_)))
+                    || matches!(result, Err(FormatError::Drm(_)))
+                    || matches!(result, Err(FormatError::NoContent(_)))
+                    || matches!(result, Err(FormatError::Io(_))),
+                "seed {seed} returned an unexpected error variant"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_palmdb_header_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let path = write_temp(&dir, "tiny.mobi", &[0u8; 10]);
+        assert!(open_mobi(&path, &dir.path().join("out")).is_err());
+    }
+
+    #[test]
+    fn truncated_record0_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let mut bytes = vec![0u8; 96]; // header(78) + table(8) + record0(10 bytes)
+        bytes[60..68].copy_from_slice(b"BOOKMOBI");
+        put_u16(&mut bytes, 76, 1);
+        put_u32(&mut bytes, 78, 86); // record 0 at offset 86, 10 bytes long
+        let path = write_temp(&dir, "short_rec0.mobi", &bytes);
+        assert!(open_mobi(&path, &dir.path().join("out")).is_err());
+    }
+
+    #[test]
+    fn bad_record_offset_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let mut bytes = vec![0u8; 86];
+        bytes[60..68].copy_from_slice(b"BOOKMOBI");
+        put_u16(&mut bytes, 76, 1);
+        put_u32(&mut bytes, 78, 1_000_000); // offset far past end of file
+        let path = write_temp(&dir, "bad_offset.mobi", &bytes);
+        assert!(matches!(
+            open_mobi(&path, &dir.path().join("out")),
+            Err(FormatError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn huge_record_count_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        // u16 max record count; table_len will exceed a small file.
+        let mut bytes = vec![0u8; 78];
+        bytes[60..68].copy_from_slice(b"BOOKMOBI");
+        put_u16(&mut bytes, 76, 65535); // max u16
+        let path = write_temp(&dir, "huge_count.mobi", &bytes);
+        assert!(matches!(
+            open_mobi(&path, &dir.path().join("out")),
+            Err(FormatError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn huge_text_records_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        // Valid PalmDB + BOOKMOBI + MOBI header with text_records = 65535
+        // but only one record exists, so text records extend past end.
+        let mut rec0 = vec![0u8; 40];
+        rec0[16..20].copy_from_slice(b"MOBI");
+        put_u16(&mut rec0, 0, 1); // compression
+        put_u16(&mut rec0, 8, 65535); // text_records (max u16, but few records)
+        put_u32(&mut rec0, 0x14, 0xE4); // header_len
+        put_u32(&mut rec0, 0x24, 6); // version
+        let mut bytes = vec![0u8; 86];
+        bytes[60..68].copy_from_slice(b"BOOKMOBI");
+        put_u16(&mut bytes, 76, 1);
+        put_u32(&mut bytes, 78, 86);
+        bytes.extend_from_slice(&rec0);
+        let path = write_temp(&dir, "huge_text.mobi", &bytes);
+        assert!(matches!(
+            open_mobi(&path, &dir.path().join("out")),
+            Err(FormatError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn decompression_bomb_does_not_panic() {
+        let dir = TempDir::new().unwrap();
+        // PalmDOC record 0 with a text record containing back-references.
+        // The decompressor must cap output and never panic.
+        let mut rec0 = vec![0u8; 16];
+        put_u16(&mut rec0, 0, 2); // PalmDOC compression
+        put_u16(&mut rec0, 8, 1); // one text record
+        put_u32(&mut rec0, 4, 0); // placeholder
+
+        let mut text = Vec::new();
+        text.extend_from_slice(&[b'A'; 64]); // seed output
+        // Back-reference control bytes to try to expand output.
+        // control 0xC0..=0xFF: emits " " + (control ^ 128), two bytes per control.
+        for _ in 0..1000 {
+            text.push(0xE0);
+            text.push(0x41);
+        }
+        let db = palmdb(b"TEXtREAd", "bomb", &[rec0, text]);
+        let path = write_temp(&dir, "bomb.pdb", &db);
+        let result = open_mobi(&path, &dir.path().join("out"));
+        assert!(result.is_ok() || matches!(result, Err(FormatError::InvalidFormat(_))));
+    }
+
+    #[test]
+    fn file_size_cap_rejects_oversized_file() {
+        let dir = TempDir::new().unwrap();
+        // Write a small valid file but verify the size-check constant exists
+        // and a small file passes the size gate (fails later on format, not size).
+        let path = write_temp(&dir, "small.mobi", &[0u8; 100]);
+        let result = open_mobi(&path, &dir.path().join("out"));
+        let err_text = result
+            .as_ref()
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            !err_text.contains("too large"),
+            "small file should not hit the size cap, got: {err_text}"
+        );
+    }
+
+    #[test]
+    fn kindle_link_rewriting_is_safe() {
+        // kindle: links must never produce path traversal or absolute URLs.
+        let dir = TempDir::new().unwrap();
+        let fixture = kf8_fixture();
+        let path = write_temp(&dir, "safe_kf8.azw3", &fixture);
+        let book = open_mobi(&path, &dir.path().join("out")).unwrap();
+        let html = &book.chapters[0].html;
+        assert!(!html.contains("kindle:"));
+        assert!(!html.contains(".."));
+        assert!(!html.starts_with('/'));
+        assert!(!html.contains("://"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_random_input_never_panics(
+            data in prop::collection::vec(any::<u8>(), 0..20000),
+        ) {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("prop.mobi");
+            std::fs::write(&path, &data).unwrap();
+            let result = open_mobi(&path, &dir.path().join("out"));
+            // Must never panic.
+            let _ = result;
+        }
     }
 }

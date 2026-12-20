@@ -748,6 +748,13 @@ fn parse_fb2_bytes(
 /// Open a FictionBook (`.fb2`) file.
 pub fn open_fb2(path: &Path, extract_dir: &Path) -> Result<ParsedBook, FormatError> {
     let base_dir = prepare_extract_dir(extract_dir)?;
+    let file_size = fs::metadata(path)?.len();
+    if file_size > MAX_FB2_BYTES {
+        return Err(FormatError::InvalidFormat(format!(
+            "FB2 file is too large ({} bytes, limit {})",
+            file_size, MAX_FB2_BYTES
+        )));
+    }
     let bytes = fs::read(path)?;
     let fallback_title = file_stem_title(path);
     parse_fb2_bytes(&bytes, &fallback_title, &base_dir)
