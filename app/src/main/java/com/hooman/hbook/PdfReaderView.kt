@@ -30,6 +30,8 @@ import kotlin.math.roundToInt
 class PdfBook(val file: File, val title: String, val pageCount: Int, val ratios: FloatArray)
 
 private const val PDF_TAG = "HbookPdf"
+private const val PDF_MAX_PAGE_WIDTH = 1440
+private const val PDF_MAX_PAGE_HEIGHT = 2400
 
 /** Opens and validates PDF files using `android.graphics.pdf.PdfRenderer` (minSdk 26). */
 object PdfSupport {
@@ -112,9 +114,6 @@ class PdfReaderView(
     private var lastPageWidth = 0
     private var lastReportedPage = -1
     private var lastReportedOffset = -1
-
-    private const val MAX_PAGE_WIDTH = 1440
-    private const val MAX_PAGE_HEIGHT = 2400
 
     private fun dp(value: Number): Int = context.dp(value)
 
@@ -291,10 +290,10 @@ class PdfReaderView(
             return
         }
         val ratio = ratios.getOrElse(index) { 1.414f }.coerceAtLeast(0.1f)
-        var widthPx = lastPageWidth.coerceIn(360, MAX_PAGE_WIDTH)
+        var widthPx = lastPageWidth.coerceIn(360, PDF_MAX_PAGE_WIDTH)
         var heightPx = max(1, (widthPx * ratio).roundToInt())
-        if (heightPx > MAX_PAGE_HEIGHT) {
-            heightPx = MAX_PAGE_HEIGHT
+        if (heightPx > PDF_MAX_PAGE_HEIGHT) {
+            heightPx = PDF_MAX_PAGE_HEIGHT
             widthPx = max(1, (heightPx / ratio).roundToInt())
         }
         val bitmap = try {
