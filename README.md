@@ -7,9 +7,9 @@ Android ebook reader with a Safe Rust core, JNI bridge, and Kotlin UI. Reads loc
 | | |
 | --- | --- |
 | Package | `com.hooman.hbook` |
-| Version | `1.0.0` (`versionCode` 3) |
+| Version | `1.1.0` (`versionCode` 4) |
 | SDK | minSdk 26, targetSdk 35, compileSdk 35 |
-| Release | [v1.0.0 — Hbook-v1.0.0.apk](https://github.com/hoomanjab/Hbook/releases/download/v1.0.0/Hbook-v1.0.0.apk) (signed, 8,562,595 bytes) |
+| Release | [v1.1.0 — Hbook-v1.1.0.apk](https://github.com/hoomanjab/Hbook/releases/tag/v1.1.0) (signed) |
 | License | [MIT](LICENSE) |
 
 ## Features
@@ -84,14 +84,14 @@ python scripts/generate_third_party_notices.py
 
 ### CI workflows
 
-- `.github/workflows/ci.yml` (push to `main`/`rust-migration`, pull requests): Rust host checks, Android APK build (4-ABI JNI via `cargo-ndk`, debug APK and unsigned release APK artifacts), Kotlin lint (`ktlintCheck`/`detekt`, currently non-blocking), and CI summary.
+- `.github/workflows/ci.yml` (push to `main`/`rust-migration`/`release/**`, pull requests): Rust host checks (including doc tests), Android APK build (4-ABI JNI via `cargo-ndk`, debug APK and unsigned release APK artifacts), Kotlin lint (`ktlintCheck`/`detekt`, currently non-blocking), and CI summary.
 - `.github/workflows/release.yml` (`v*` tag push or manual dispatch): builds the 4-ABI JNI library, signs the release APK using repository secrets `HBOOK_KEYSTORE_BASE64`, `HBOOK_KEYSTORE_PASSWORD`, `HBOOK_KEY_ALIAS`, and `HBOOK_KEY_PASSWORD`, verifies it with `apksigner`, and publishes `Hbook-<tag>.apk` plus `THIRD-PARTY-NOTICES.md` and `CREDITS.md` to GitHub Releases.
 
-### Verification status (v1.0.0)
+### Verification status (v1.1.0)
 
-- Host Rust: 70 tests pass (`hbook-epub` 30, `hbook-jni` 9, `hbook-quote` 10, `hbook-store` 21); check, clippy with `-D warnings`, and docs pass.
-- CI: all jobs pass; release APK verified with APK Signature Scheme v2; all 13 JNI exports present in `libhbook_jni.so` for `arm64-v8a`, `armeabi-v7a`, `x86`, and `x86_64`.
-- On-device checks are still pending: TalkBack, Persian shaping/RTL, quote-card rendering, system font scale/IME/cutout handling, and EPUB rendering in the WebView.
+- Host Rust: 140 tests pass (`hbook-epub` 44, `hbook-formats` 51, `hbook-jni` 14, `hbook-quote` 10, `hbook-store` 21); 6 doc tests pass; check, clippy with `-D warnings`, and docs pass.
+- CI: all jobs pass; release APK verified with APK Signature Scheme v2; all 14 JNI exports present in `libhbook_jni.so` for `arm64-v8a`, `armeabi-v7a`, `x86`, and `x86_64`.
+- On-device checks are still pending: TalkBack, Persian shaping/RTL, quote-card rendering, system font scale/IME/cutout handling, PDF page rendering, and EPUB rendering in the WebView.
 
 ## Known limitations
 

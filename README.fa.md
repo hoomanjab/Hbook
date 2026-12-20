@@ -7,9 +7,9 @@
 | | |
 | --- | --- |
 | بسته | `com.hooman.hbook` |
-| نسخه | `1.0.0` (`versionCode` 3) |
+| نسخه | `1.1.0` (`versionCode` 4) |
 | SDK | minSdk 26، targetSdk 35، compileSdk 35 |
-| انتشار | [v1.0.0 — Hbook-v1.0.0.apk](https://github.com/hoomanjab/Hbook/releases/download/v1.0.0/Hbook-v1.0.0.apk) (امضاشده، ۸٬۵۶۲٬۵۹۵ بایت) |
+| انتشار | [v1.1.0 — Hbook-v1.1.0.apk](https://github.com/hoomanjab/Hbook/releases/tag/v1.1.0) (امضاشده) |
 | مجوز | [MIT](LICENSE) |
 
 ## امکانات
@@ -84,14 +84,14 @@ python scripts/generate_third_party_notices.py
 
 ### ورک‌فلوهای CI
 
-- `.github/workflows/ci.yml` (push به `main`/`rust-migration` و pull requestها): بررسی‌های host راست، بیلد APK اندروید (کتابخانهٔ JNI چهار ABI با `cargo-ndk`، خروجی APK دیباگ و release بدون امضا)، lint کاتلین (`ktlintCheck`/`detekt`، فعلاً غیرمسدودکننده) و خلاصهٔ CI.
+- `.github/workflows/ci.yml` (push به `main`/`rust-migration`/`release/**` و pull requestها): بررسی‌های host راست (شامل doc test)، بیلد APK اندروید (کتابخانهٔ JNI چهار ABI با `cargo-ndk`، خروجی APK دیباگ و release بدون امضا)، lint کاتلین (`ktlintCheck`/`detekt`، فعلاً غیرمسدودکننده) و خلاصهٔ CI.
 - `.github/workflows/release.yml` (تگ `v*` یا اجرای دستی): بیلد کتابخانهٔ JNI چهار ABI، امضای APK با secretهای `HBOOK_KEYSTORE_BASE64`، `HBOOK_KEYSTORE_PASSWORD`، `HBOOK_KEY_ALIAS` و `HBOOK_KEY_PASSWORD`، تأیید با `apksigner` و انتشار `Hbook-<tag>.apk` به‌همراه `THIRD-PARTY-NOTICES.md` و `CREDITS.md` در GitHub Releases.
 
-### وضعیت بررسی (نسخهٔ v1.0.0)
+### وضعیت بررسی (نسخهٔ v1.1.0)
 
-- تست‌های host راست: ۷۰ تست موفق (`hbook-epub` ۳۰، `hbook-jni` ۹، `hbook-quote` ۱۰، `hbook-store` ۲۱)؛ check، clippy با `-D warnings` و doc موفق.
-- CI: همهٔ jobها موفق؛ APK امضاشده با APK Signature Scheme v2 تأیید شد؛ هر ۱۳ خروجی JNI در `libhbook_jni.so` برای `arm64-v8a`، `armeabi-v7a`، `x86` و `x86_64` موجود است.
-- تست روی دستگاه واقعی هنوز انجام نشده: TalkBack، شکل‌دهی فارسی/RTL، رندر کارت نقل‌قول، اندازهٔ قلم/IME/cutout سیستم و رندر EPUB در WebView.
+- تست‌های host راست: ۱۴۰ تست موفق (`hbook-epub` ۴۴، `hbook-formats` ۵۱، `hbook-jni` ۱۴، `hbook-quote` ۱۰، `hbook-store` ۲۱)؛ ۶ doc test موفق؛ check، clippy با `-D warnings` و doc موفق.
+- CI: همهٔ jobها موفق؛ APK امضاشده با APK Signature Scheme v2 تأیید شد؛ هر ۱۴ خروجی JNI در `libhbook_jni.so` برای `arm64-v8a`، `armeabi-v7a`، `x86` و `x86_64` موجود است.
+- تست روی دستگاه واقعی هنوز انجام نشده: TalkBack، شکل‌دهی فارسی/RTL، رندر کارت نقل‌قول، اندازهٔ قلم/IME/cutout سیستم، رندر صفحه‌های PDF و رندر EPUB در WebView.
 
 ## محدودیت‌های شناخته‌شده
 
