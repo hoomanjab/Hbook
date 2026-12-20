@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
 
     private val store by lazy { RustStore(this) }
     private var book: EpubBook? = null
+    private var pdfBook: PdfBook? = null
     private var bookKey = ""
     private var chapterIndex = 0
     private var themeIndex = ThemeTokens.defaultThemeIndex
@@ -78,6 +79,7 @@ class MainActivity : AppCompatActivity() {
     private var insetBottom = 0
 
     private var web: WebView? = null
+    private var pdfView: PdfReaderView? = null
     private var topBar: View? = null
     private var bottomBar: View? = null
     private var prevBarItem: View? = null
@@ -160,7 +162,7 @@ class MainActivity : AppCompatActivity() {
         super.onConfigurationChanged(newConfig)
         removeOverlayImmediate()
         clearNotice()
-        if (screen == Screen.READER && book != null) {
+        if (screen == Screen.READER && (book != null || pdfBook != null)) {
             buildReader(lastScrollY)
         } else {
             buildHome()
@@ -175,6 +177,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         clearNotice()
         destroyWeb()
+        destroyPdf()
         super.onDestroy()
     }
 
@@ -193,6 +196,16 @@ class MainActivity : AppCompatActivity() {
             (old.parent as? ViewGroup)?.removeView(old)
             old.stopLoading()
             old.destroy()
+        }
+    }
+
+    private fun destroyPdf() {
+        val old = pdfView
+        pdfView = null
+        if (old != null) {
+            old.removeCallbacks(progressSaver)
+            (old.parent as? ViewGroup)?.removeView(old)
+            runCatching { old.close() }
         }
     }
 
@@ -230,6 +243,7 @@ class MainActivity : AppCompatActivity() {
         val host = content ?: return
         host.removeAllViews()
         destroyWeb()
+        destroyPdf()
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -283,7 +297,7 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
         sectionHead.addView(
-            hbText(if (book != null) "1 book" else "0 books", 12f, t.muted, HbookType.sansMedium, 0f),
+            hbText(if (book != null || pdfBook != null) "1 book" else "0 books", 12f, t.muted, HbookType.sansMedium, 0f),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         inner.addView(
@@ -293,11 +307,11 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        val current = book
-        if (current == null) {
+        val hasBook = book != null || pdfBook != null
+        if (!hasBook) {
             inner.addView(buildEmptyLibrary(t))
         } else {
-            inner.addView(buildBookRow(current, t))
+            inner.addView(buildBookRow(t))
             inner.addView(buildImportLink(t, hasBook = true))
         }
 
@@ -310,7 +324,7 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         )
         column.addView(
-            hbText("EPUB only \u00B7 Nothing leaves this device", 12f, t.muted, HbookType.sansMedium).apply {
+            hbText("EPUB \u00B7 PDF \u00B7 MOBI \u00B7 FB2 \u00B7 TXT \u00B7 CBZ \u00B7 On-device", 12f, t.muted, HbookType.sansMedium).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(24), dp(12), dp(24), dp(14))
             },
@@ -337,9 +351,9 @@ class MainActivity : AppCompatActivity() {
         )
         box.addView(
             hbText(
-                "Import an EPUB from this device to begin reading.",
+                "Import an EPUB, PDF, MOBI, FB2, TXT, or comic from this device to begin reading.",
                 15f, t.muted, HbookType.sans, 0f, 1.15f
-            ).apply { maxWidth = dp(268) },
+            ).apply { maxWidth = dp(280) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(6)
                 bottomMargin = dp(22)
@@ -348,7 +362,7 @@ class MainActivity : AppCompatActivity() {
         val button = HbPrimaryButton(this)
         button.configure(
             t,
-            label = if (loadingBook) "Opening\u2026" else "Open an EPUB",
+            label = if (loadingBook) "Opening\u2026" else "Open a book",
             iconRes = if (loadingBook) null else R.drawable.ic_open,
             loading = loadingBook
         )
@@ -374,7 +388,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun buildBookRow(b: EpubBook, t: ThemeTokens.PaperTheme): View {
+    private fun buildBookRow(t: ThemeTokens.PaperTheme): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -383,16 +397,23 @@ class MainActivity : AppCompatActivity() {
             isFocusable = true
             foreground = ripple(t.tint)
         }
-        val chapterCount = b.chapters.size.coerceAtLeast(1)
+        val pdf = pdfBook
+        val current = book
+        val title = current?.title ?: pdf?.title ?: "Untitled"
+        val author = current?.author.orEmpty()
+        val chapterCount = (if (current == null && pdf != null) pdf.pageCount else current?.chapters?.size ?: 1)
+            .coerceAtLeast(1)
         val chapterNow = (chapterIndex + 1).coerceIn(1, chapterCount)
-        val byline = if (b.author.isNotBlank()) " by ${b.author}" else ""
-        val label = "Continue reading ${b.title}$byline, chapter $chapterNow of $chapterCount"
+        val isPdf = current == null && pdf != null
+        val unit = if (isPdf) "page" else "chapter"
+        val byline = if (author.isNotBlank()) " by $author" else ""
+        val label = "Continue reading $title$byline, $unit $chapterNow of $chapterCount"
         row.markAsButton(label)
 
         val cover = FrameLayout(this).apply {
             background = roundedBg(t.surface, ThemeTokens.radiusXs, t.border, 1)
         }
-        val initial = b.title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "H"
+        val initial = title.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "H"
         cover.addView(
             hbText(initial, 25f, t.accent, HbookType.serifBold).apply {
                 gravity = Gravity.CENTER
@@ -417,7 +438,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
         meta.addView(
-            hbText(b.title, 19f, t.fg, HbookType.serifBold).apply {
+            hbText(title, 19f, t.fg, HbookType.serifBold).apply {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 textDirection = View.TEXT_DIRECTION_FIRST_STRONG
@@ -425,9 +446,9 @@ class MainActivity : AppCompatActivity() {
             },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        if (b.author.isNotBlank()) {
+        if (author.isNotBlank()) {
             meta.addView(
-                hbText(b.author, 13f, t.muted, HbookType.sans).apply {
+                hbText(author, 13f, t.muted, HbookType.sans).apply {
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     textDirection = View.TEXT_DIRECTION_FIRST_STRONG
@@ -440,7 +461,7 @@ class MainActivity : AppCompatActivity() {
         }
         meta.addView(
             hbText(
-                "CHAPTER $chapterNow OF $chapterCount",
+                if (isPdf) "PAGE $chapterNow OF $chapterCount" else "CHAPTER $chapterNow OF $chapterCount",
                 12f, t.accent, HbookType.sansBold, 0.06f
             ),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -461,9 +482,16 @@ class MainActivity : AppCompatActivity() {
         row.hideFromAccessibility()
         row.markAsButton(label)
         row.bindHbookClick {
-            val loaded = book ?: return@bindHbookClick
-            chapterIndex = store.chapter(bookKey).coerceIn(0, loaded.chapters.lastIndex)
-            buildReader()
+            if (pdfBook != null && book == null) {
+                val pageCount = pdfBook?.pageCount ?: return@bindHbookClick
+                chapterIndex = store.chapter(bookKey).coerceIn(0, pageCount - 1)
+                lastScrollY = store.scroll(bookKey).coerceAtLeast(0)
+                buildReader()
+            } else {
+                val loaded = book ?: return@bindHbookClick
+                chapterIndex = store.chapter(bookKey).coerceIn(0, loaded.chapters.lastIndex)
+                buildReader()
+            }
         }
         val wrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -491,7 +519,7 @@ class MainActivity : AppCompatActivity() {
             isFocusable = !loadingBook
             foreground = ripple(t.tint, ThemeTokens.radiusSm)
         }
-        val label = if (loadingBook) "Opening\u2026" else if (hasBook) "Import another EPUB" else "Open an EPUB"
+        val label = if (loadingBook) "Opening\u2026" else if (hasBook) "Import another book" else "Open a book"
         if (!loadingBook) {
             link.addView(
                 hbIcon(R.drawable.ic_open, 20, t.accent).apply {
@@ -523,7 +551,27 @@ class MainActivity : AppCompatActivity() {
         startActivityForResult(
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
-                type = "application/epub+zip"
+                // Allow providers to surface EPUB, PDF, MOBI/AZW3, FB2, plain
+                // text, and comic files regardless of how each provider labels
+                // their MIME type. Many providers report unknown ebooks as
+                // application/octet-stream, so that type is included too.
+                type = "*/*"
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf(
+                        "application/epub+zip",
+                        "application/pdf",
+                        "application/x-mobipocket-ebook",
+                        "application/vnd.amazon.ebook",
+                        "application/x-fictionbook+xml",
+                        "application/x-fictionbook",
+                        "text/plain",
+                        "text/markdown",
+                        "application/vnd.comicbook+zip",
+                        "application/zip",
+                        "application/octet-stream"
+                    )
+                )
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
             },
             REQUEST_PICK
@@ -538,37 +586,46 @@ class MainActivity : AppCompatActivity() {
         try {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } catch (_: Exception) {
-            // Some providers grant only a temporary read permission; EpubBook caches the file.
+            // Some providers grant only a temporary read permission; BookLoader caches the file.
         }
         loadingBook = true
         if (screen == Screen.HOME) buildHome()
         val appContext = applicationContext
         Thread({
             try {
-                val parsed = try {
-                    RustEpub.open(appContext, uri)
-                } catch (t: Throwable) {
-                    Log.w("Hbook", "Rust EPUB loader failed; using Kotlin loader", t)
-                    EpubBook.open(appContext, uri)
-                }
+                val loaded = BookLoader.open(appContext, uri)
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     loadingBook = false
-                    book = parsed
-                    bookKey = "${parsed.title}:${parsed.author}"
-                    chapterIndex = store.chapter(bookKey).coerceIn(0, parsed.chapters.lastIndex)
-                    buildReader()
+                    when (loaded) {
+                        is LoadedBook.Reflowable -> {
+                            pdfBook = null
+                            book = loaded.book
+                            bookKey = "${loaded.book.title}:${loaded.book.author}"
+                            chapterIndex = store.chapter(bookKey).coerceIn(0, loaded.book.chapters.lastIndex)
+                            buildReader()
+                        }
+                        is LoadedBook.Pdf -> {
+                            book = null
+                            pdfBook = loaded.book
+                            bookKey = "${loaded.book.title}:"
+                            chapterIndex = store.chapter(bookKey).coerceIn(0, loaded.book.pageCount - 1)
+                            lastScrollY = store.scroll(bookKey).coerceAtLeast(0)
+                            buildReader()
+                        }
+                    }
                 }
             } catch (e: Exception) {
-                Log.w("Hbook", "Could not open EPUB", e)
+                Log.w("Hbook", "Could not open book", e)
+                val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     loadingBook = false
                     if (screen == Screen.HOME) buildHome()
-                    showErrorSheet()
+                    showErrorSheet(detail)
                 }
             }
-        }, "hbook-epub-open").start()
+        }, "hbook-book-open").start()
     }
 
     // ---------------------------------------------------------------------
@@ -576,6 +633,11 @@ class MainActivity : AppCompatActivity() {
     // ---------------------------------------------------------------------
 
     private fun buildReader(scrollOverride: Int? = null) {
+        val pdf = pdfBook
+        if (pdf != null && book == null) {
+            buildPdfReader(pdf, scrollOverride)
+            return
+        }
         val b = book ?: return
         removeOverlayImmediate()
         clearNotice()
@@ -587,6 +649,7 @@ class MainActivity : AppCompatActivity() {
         val host = content ?: return
         host.removeAllViews()
         destroyWeb()
+        destroyPdf()
 
         val layer = FrameLayout(this).apply { setBackgroundColor(t.bg) }
         val wv = WebView(this).apply {
@@ -628,7 +691,7 @@ class MainActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
-        val top = buildReaderTopBar(b, t)
+        val top = buildReaderTopBar(b.title, t)
         val bottom = buildReaderBottomBar(t)
         layer.addView(
             top,
@@ -658,25 +721,132 @@ class MainActivity : AppCompatActivity() {
         loadChapter(restored)
     }
 
+    private fun buildPdfReader(pdf: PdfBook, scrollOverride: Int? = null) {
+        removeOverlayImmediate()
+        clearNotice()
+        screen = Screen.READER
+        liveSelection = ""
+        lastPromptedSelection = ""
+        val t = appliedTheme()
+        applyWindowSurface(t.bg, t.dark)
+        val host = content ?: return
+        host.removeAllViews()
+        destroyWeb()
+        destroyPdf()
+
+        val layer = FrameLayout(this).apply { setBackgroundColor(t.bg) }
+        val pv = try {
+            PdfReaderView(
+                this,
+                pdf.file,
+                pdf.ratios,
+                onProgress = { page, offset ->
+                    if (pdfView != null && screen == Screen.READER && pdfBook != null) {
+                        val clamped = page.coerceIn(0, pdf.pageCount - 1)
+                        if (chapterIndex != clamped || lastScrollY != offset) {
+                            chapterIndex = clamped
+                            lastScrollY = offset
+                            updateReaderSubtitle()
+                            updateChapterNav()
+                            if (bookKey.isNotEmpty()) scheduleProgressSave()
+                        }
+                    }
+                },
+                onTap = {
+                    if (overlay == null && screen == Screen.READER) toggleChrome()
+                }
+            )
+        } catch (e: Exception) {
+            Log.w("Hbook", "Could not render PDF", e)
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            pdfBook = null
+            book = null
+            bookKey = ""
+            buildHome()
+            showErrorSheet(detail)
+            return
+        }
+        pv.applyTheme(t)
+        pdfView = pv
+        layer.addView(
+            pv,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        chapterIndex = chapterIndex.coerceIn(0, pdf.pageCount - 1)
+        val restored = (scrollOverride ?: store.scroll(bookKey)).coerceAtLeast(0)
+        lastScrollY = restored
+
+        val top = buildReaderTopBar(pdf.title, t)
+        val bottom = buildReaderBottomBar(t)
+        layer.addView(
+            top,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(ThemeTokens.layoutToolbar), Gravity.TOP
+            )
+        )
+        layer.addView(
+            bottom,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(ThemeTokens.layoutBottombar), Gravity.BOTTOM
+            )
+        )
+        host.addView(
+            layer,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        topBar = top
+        bottomBar = bottom
+        chromeVisible = true
+        top.translationY = 0f
+        top.alpha = 1f
+        bottom.translationY = 0f
+        bottom.alpha = 1f
+
+        updateReaderSubtitle()
+        updateChapterNav()
+        pv.scrollToPage(chapterIndex, restored)
+    }
+
+    private fun updateReaderSubtitle() {
+        val t = appliedTheme()
+        val pdf = pdfBook
+        val text = if (pdf != null && book == null) {
+            "Page ${chapterIndex + 1} of ${pdf.pageCount} \u00B7 PDF"
+        } else {
+            val b = book
+            val c = b?.chapters?.getOrNull(chapterIndex)
+            if (b != null && c != null) {
+                "Chapter ${chapterIndex + 1} of ${b.chapters.size} \u00B7 ${c.title}"
+            } else {
+                ""
+            }
+        }
+        chapterSubtitle?.text = text
+        chapterSubtitle?.setTextColor(t.muted)
+    }
+
     /** Debounce scroll persistence: one write after scrolling settles instead of per frame. */
     private fun scheduleProgressSave() {
-        val wv = web ?: return
-        wv.removeCallbacks(progressSaver)
-        wv.postDelayed(progressSaver, 300L)
+        val owner: View = web ?: pdfView ?: return
+        owner.removeCallbacks(progressSaver)
+        owner.postDelayed(progressSaver, 300L)
     }
 
     private fun cancelPendingProgressSave() {
         web?.removeCallbacks(progressSaver)
+        pdfView?.removeCallbacks(progressSaver)
     }
 
     private fun persistProgress() {
         web?.removeCallbacks(progressSaver)
-        if (screen == Screen.READER && book != null && bookKey.isNotEmpty()) {
+        pdfView?.removeCallbacks(progressSaver)
+        if (screen == Screen.READER && (book != null || pdfBook != null) && bookKey.isNotEmpty()) {
             store.saveProgress(bookKey, chapterIndex, lastScrollY)
         }
     }
 
-    private fun buildReaderTopBar(b: EpubBook, t: ThemeTokens.PaperTheme): View {
+    private fun buildReaderTopBar(title: String, t: ThemeTokens.PaperTheme): View {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(t.surface)
@@ -694,7 +864,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(4), 0, dp(4), 0)
         }
         meta.addView(
-            hbText(b.title, 16f, t.fg, HbookType.serifBold).apply {
+            hbText(title, 16f, t.fg, HbookType.serifBold).apply {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 textDirection = View.TEXT_DIRECTION_FIRST_STRONG
@@ -747,24 +917,33 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), 0, dp(4), 0)
         }
-        val b = book
-        val count = b?.chapters?.size ?: 1
+        val isPdf = pdfBook != null && book == null
+        val count = (if (isPdf) pdfBook?.pageCount else book?.chapters?.size) ?: 1
         val prev = buildBarItem(t, "Prev", R.drawable.ic_back, chapterIndex > 0) { moveChapter(-1) }
         val next = buildBarItem(t, "Next", R.drawable.ic_next, chapterIndex < count - 1) { moveChapter(1) }
         prevBarItem = prev
         nextBarItem = next
         row.addView(prev)
         row.addView(
-            buildBarItem(t, "Contents", R.drawable.ic_contents, true) { showContentsSheet() }
+            buildBarItem(
+                t,
+                if (isPdf) "Pages" else "Contents",
+                R.drawable.ic_contents,
+                true
+            ) {
+                if (isPdf) showPdfPagesSheet() else showContentsSheet()
+            }
         )
         row.addView(
             buildBarItem(t, "Appearance", null, true, showAa = true) {
                 showAppearanceSheet(initial = true)
             }
         )
-        row.addView(
-            buildBarItem(t, "Notes", R.drawable.ic_note, true) { showNotesSheet() }
-        )
+        if (!isPdf) {
+            row.addView(
+                buildBarItem(t, "Notes", R.drawable.ic_note, true) { showNotesSheet() }
+            )
+        }
         row.addView(next)
         bar.addView(
             row,
@@ -822,7 +1001,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateChapterNav() {
-        val count = book?.chapters?.size ?: 0
+        val count = if (pdfBook != null && book == null) {
+            pdfBook?.pageCount ?: 0
+        } else {
+            book?.chapters?.size ?: 0
+        }
         setBarItemEnabled(prevBarItem, chapterIndex > 0)
         setBarItemEnabled(nextBarItem, chapterIndex < count - 1)
     }
@@ -836,6 +1019,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun moveChapter(delta: Int) {
+        val pdf = pdfBook
+        if (pdf != null && book == null) {
+            val next = (chapterIndex + delta).coerceIn(0, pdf.pageCount - 1)
+            if (next == chapterIndex) return
+            cancelPendingProgressSave()
+            chapterIndex = next
+            lastScrollY = 0
+            if (bookKey.isNotEmpty()) store.saveProgress(bookKey, chapterIndex, 0)
+            pdfView?.scrollToPage(next, 0)
+            updateReaderSubtitle()
+            updateChapterNav()
+            return
+        }
         val b = book ?: return
         val next = (chapterIndex + delta).coerceIn(0, b.chapters.lastIndex)
         if (next == chapterIndex) return
@@ -852,8 +1048,7 @@ class MainActivity : AppCompatActivity() {
         val c = b.chapters.getOrNull(chapterIndex) ?: return
         updateChapterNav()
         val t = appliedTheme()
-        chapterSubtitle?.text = "Chapter ${chapterIndex + 1} of ${b.chapters.size} \u00B7 ${c.title}"
-        chapterSubtitle?.setTextColor(t.muted)
+        updateReaderSubtitle()
         wv.setBackgroundColor(t.bg)
         suppressScroll = true
         pendingScrollY = scroll.coerceAtLeast(0)
@@ -1419,6 +1614,7 @@ class MainActivity : AppCompatActivity() {
             appearanceLineHeight = lineHeight
         }
         val draft = ThemeTokens.themes[appearanceThemeIndex.coerceIn(0, ThemeTokens.themes.lastIndex)]
+        val isPdfMode = pdfBook != null && book == null
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -1503,6 +1699,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        if (!isPdfMode) {
         val previewCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
@@ -1639,6 +1836,7 @@ class MainActivity : AppCompatActivity() {
                 topMargin = dp(8)
             }
         )
+        }
 
         val applyButton = HbPrimaryButton(this).apply {
             configure(draft, "Apply")
@@ -1648,14 +1846,14 @@ class MainActivity : AppCompatActivity() {
                 lineHeight = appearanceLineHeight
                 val y = lastScrollY
                 dismissSheet {
-                    if (screen == Screen.READER && book != null) buildReader(y) else buildHome()
+                    if (screen == Screen.READER && (book != null || pdfBook != null)) buildReader(y) else buildHome()
                 }
             }
         }
         showSheet(
             theme = draft,
             title = "Appearance",
-            subtitle = book?.title,
+            subtitle = book?.title ?: pdfBook?.title,
             bodyContent = body,
             footer = sheetFooter(applyButton),
             animate = animate
@@ -1764,6 +1962,74 @@ class MainActivity : AppCompatActivity() {
             }
         )
         return frame
+    }
+
+    private fun showPdfPagesSheet() {
+        val pdf = pdfBook ?: return
+        val t = appliedTheme()
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(
+            hbText("Jump to page", 15f, t.fg, HbookType.sansMedium),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        body.addView(
+            hbText("Page 1\u2013${pdf.pageCount}", 13f, t.muted, HbookType.sans).apply {
+                textDirection = View.TEXT_DIRECTION_LTR
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+            }
+        )
+        val input = EditText(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextColor(t.fg)
+            setHintTextColor(t.muted)
+            hint = "Page number"
+            typeface = HbookType.sans
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+            includeFontPadding = false
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = roundedBg(t.bg, 14, t.muted, 1)
+            setText((chapterIndex + 1).coerceIn(1, pdf.pageCount).toString())
+            setSelection(text.length)
+        }
+        body.addView(
+            input,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(14)
+            }
+        )
+        val go = HbPrimaryButton(this).apply {
+            configure(t, "Go to page")
+            bindHbookClick {
+                val page = input.text.toString().trim().toIntOrNull()
+                if (page == null || page !in 1..pdf.pageCount) {
+                    showNotice("Enter a page between 1 and ${pdf.pageCount}")
+                } else {
+                    val target = page - 1
+                    cancelPendingProgressSave()
+                    chapterIndex = target
+                    lastScrollY = 0
+                    if (bookKey.isNotEmpty()) store.saveProgress(bookKey, chapterIndex, 0)
+                    dismissSheet {
+                        if (screen == Screen.READER && pdfBook != null && book == null) {
+                            pdfView?.scrollToPage(target, 0)
+                            updateReaderSubtitle()
+                            updateChapterNav()
+                        }
+                    }
+                }
+            }
+        }
+        showSheet(t, "Pages", pdf.title, bodyContent = body, footer = sheetFooter(go))
+        input.requestFocus()
+        input.postDelayed({
+            if (!sheetClosing && input.isAttachedToWindow) {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }, 260L)
     }
 
     private fun showContentsSheet() {
@@ -2179,31 +2445,40 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showMenuSheet() {
-        val b = book ?: return
+        val title = book?.title ?: pdfBook?.title ?: return
+        val isPdf = pdfBook != null && book == null
         val t = appliedTheme()
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val actions = listOf(
-            Triple(R.drawable.ic_quote, "Create quote card") {
-                val passage = liveSelection.trim()
-                if (passage.isBlank()) {
-                    dismissSheet { showNotice("Select a passage, then create a quote card.") }
-                } else {
-                    clearWebSelection()
-                    dismissSheet { showQuoteSheet(passage) }
+        val actions = buildList {
+            if (!isPdf) {
+                add(
+                    Triple(R.drawable.ic_quote, "Create quote card") {
+                        val passage = liveSelection.trim()
+                        if (passage.isBlank()) {
+                            dismissSheet { showNotice("Select a passage, then create a quote card.") }
+                        } else {
+                            clearWebSelection()
+                            dismissSheet { showQuoteSheet(passage) }
+                        }
+                    }
+                )
+            }
+            add(
+                Triple(R.drawable.ic_book, "Back to library") {
+                    dismissSheet { buildHome() }
                 }
-            },
-            Triple(R.drawable.ic_book, "Back to library") {
-                dismissSheet { buildHome() }
-            },
-            Triple(R.drawable.ic_info, "Open source licenses") {
-                dismissSheet { showLicensesSheet() }
-            },
-        )
+            )
+            add(
+                Triple(R.drawable.ic_info, "Open source licenses") {
+                    dismissSheet { showLicensesSheet() }
+                }
+            )
+        }
         body.addView(
             actionRows(t, actions),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
-        showSheet(t, "More", b.title, bodyContent = body)
+        showSheet(t, "More", title, bodyContent = body)
     }
 
     private fun showLicensesSheet() {
@@ -2235,7 +2510,7 @@ class MainActivity : AppCompatActivity() {
         showSheet(t, "Open source licenses", bodyContent = body)
     }
 
-    private fun showErrorSheet() {
+    private fun showErrorSheet(detail: String? = null) {
         val t = appliedTheme()
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2261,7 +2536,7 @@ class MainActivity : AppCompatActivity() {
         )
         body.addView(
             hbText(
-                "This file doesn\u2019t look like a readable EPUB. Try another file.",
+                "This file doesn\u2019t look like a readable book. Try an EPUB, PDF, MOBI, AZW3, FB2, TXT, or CBZ file.",
                 15f, t.muted, HbookType.sans, 0f, 1.15f
             ).apply {
                 gravity = Gravity.CENTER
@@ -2271,6 +2546,18 @@ class MainActivity : AppCompatActivity() {
                 topMargin = dp(8)
             }
         )
+        if (!detail.isNullOrBlank()) {
+            body.addView(
+                hbText("Details: $detail", 11.5f, t.muted, HbookType.sans, 0f, 1.25f).apply {
+                    gravity = Gravity.CENTER
+                    maxWidth = dp(282)
+                    setTextIsSelectable(true)
+                },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(8)
+                }
+            )
+        }
         val button = HbPrimaryButton(this).apply {
             configure(t, "Choose another file", R.drawable.ic_open)
             bindHbookClick { dismissSheet { pickBook() } }
