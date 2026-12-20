@@ -3,9 +3,6 @@ package com.hooman.hbook
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
-import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
-import java.lang.reflect.Type
 
 /**
  * JNI bridge for Hbook Rust modules.
@@ -17,7 +14,6 @@ class HbookJni {
         private var sInitialized = false
         private lateinit var sContext: Context
         private lateinit var sPrefs: SharedPreferences
-        private val sGson = Gson()
 
         /**
          * Initialize the JNI bridge.
@@ -27,7 +23,8 @@ class HbookJni {
         fun init(context: Context) {
             if (sInitialized) return
             sContext = context.applicationContext
-            sPrefs = sContext.getSharedPreferences("hbook_rust", Context.MODE_PRIVATE)
+            // Legacy-compatible prefs file shared with Kotlin ReaderStore.
+            sPrefs = sContext.getSharedPreferences("hbook_reader", Context.MODE_PRIVATE)
             // Load the native library
             System.loadLibrary("hbook_jni")
             // Initialize Rust store
@@ -115,11 +112,12 @@ class HbookJni {
             }
         }
 
+        /** Packed as `chapter shl 32 or (scrollY and 0xFFFFFFFF)` to match nativeGetProgress. */
         @JvmStatic
-        fun getProgress(bookKey: String): Pair<Int, Int> {
+        fun getProgress(bookKey: String): Long {
             val chapter = sPrefs.getInt("${bookKey}.chapter", 0)
             val scroll = sPrefs.getInt("${bookKey}.scroll", 0)
-            return Pair(chapter, scroll)
+            return (chapter.toLong() shl 32) or (scroll.toLong() and 0xFFFFFFFFL)
         }
 
         @JvmStatic
@@ -132,15 +130,9 @@ class HbookJni {
         ): Boolean {
             return try {
                 val key = "${bookKey}.marks"
-                val existingJson = sPrefs.getString(key, "[]") ?: "[]"
-                val type = object : TypeToken<MutableList<Mark>>() {}.type
-                val marks = sGson.fromJson<MutableList<Mark>>(existingJson, type) ?: mutableListOf()
-
-                marks.add(Mark(markType, text, note, timestamp))
-
-                sPrefs.edit()
-                    .putString(key, sGson.toJson(marks))
-                    .apply()
+                val existing = sPrefs.getString(key, "").orEmpty()
+                val line = listOf(markType, text, note).joinToString("\t")
+                sPrefs.edit().putString(key, (existing + "\n" + line).trim()).apply()
                 true
             } catch (e: Exception) {
                 Log.e(TAG, "saveMark failed", e)
@@ -150,9 +142,7 @@ class HbookJni {
 
         @JvmStatic
         fun getMarks(bookKey: String): String {
-            val key = "${bookKey}.marks"
-            val existingJson = sPrefs.getString(key, "[]") ?: "[]"
-            return existingJson
+            return sPrefs.getString("${bookKey}.marks", "").orEmpty()
         }
 
         @JvmStatic
@@ -184,14 +174,4 @@ class HbookJni {
         @JvmStatic
         external fun nativeInitStore()
     }
-
-    /**
-     * Mark data class matching Rust Mark struct
-     */
-    data class Mark(
-        val type: String,      // "Note", "Highlight", "Quote"
-        val text: String,
-        val note: String,
-        val timestamp: Long
-    )
 }
