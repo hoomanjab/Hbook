@@ -55,9 +55,19 @@ pub struct ManifestItem {
 impl ManifestItem {
     /// Parse manifest item from XML element
     pub fn from_element(elem: &Element) -> Option<Self> {
-        let id = elem.attributes.get("id")?.clone();
-        let href = elem.attributes.get("href")?.clone();
-        let media_type = elem.attributes.get("media-type")?.clone();
+        let id = elem.attributes.get("id")?.trim().to_string();
+        let href = elem.attributes.get("href")?.trim().to_string();
+        if id.is_empty() || href.is_empty() {
+            return None;
+        }
+        // Some EPUBs omit media-type or leave it empty; callers also check
+        // the href extension, so an empty string is preferred over dropping
+        // the item from the manifest entirely.
+        let media_type = elem
+            .attributes
+            .get("media-type")
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default();
 
         Some(Self {
             id,

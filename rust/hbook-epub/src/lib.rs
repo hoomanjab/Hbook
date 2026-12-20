@@ -41,6 +41,7 @@ pub mod container;
 pub mod manifest;
 pub mod opf;
 pub mod spine;
+mod xml;
 
 pub use chapter::EpubChapter;
 pub use container::Container;
@@ -140,6 +141,23 @@ impl EpubBook {
         Ok(book)
     }
 
+    /// Build a book from already-parsed metadata and chapters.
+    ///
+    /// This is used by multi-format loaders that produce the same chapter
+    /// model from non-EPUB files; no extraction directory is attached.
+    pub fn from_chapters<T: Into<String>, A: Into<String>>(
+        title: T,
+        author: A,
+        chapters: Vec<EpubChapter>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            author: author.into(),
+            chapters,
+            _extract_dir: None,
+        }
+    }
+
     /// Open and parse an EPUB file, extracting into a caller-owned directory.
     ///
     /// Unlike [`EpubBook::open`], this never creates a temporary directory and
@@ -170,27 +188,69 @@ impl EpubBook {
 
         // Extract EPUB with path traversal protection
         Self::extract_epub(epub_path, extract_root)?;
-
-        // Parse container.xml to find OPF
-        let container_path = extract_root.join("META-INF/container.xml");
-        let container = Container::parse(&container_path)?;
-
-        // Find the rootfile (OPF) path
-        let rootfile = container
-            .rootfiles
-            .first()
-            .ok_or_else(|| EpubError::InvalidStructure("No rootfile in container.xml".to_string()))?;
-
-        let opf_path = extract_root.join(&rootfile.full_path);
-        let opf_path = fs::canonicalize(&opf_path).map_err(EpubError::Io)?;
-
-        // Verify OPF is within extraction root (path traversal check)
         let extract_root_canonical = fs::canonicalize(extract_root)?;
-        if !opf_path.starts_with(&extract_root_canonical) {
-            return Err(EpubError::PathTraversal(
-                "OPF path escapes extraction directory".to_string(),
-            ));
+
+        // Parse container.xml to find OPF, falling back to scanning the
+        // extracted tree if the container is missing or malformed (some
+        // real-world EPUBs have a broken META-INF/container.xml).
+        let container_path = extract_root.join("META-INF/container.xml");
+        let mut rootfile_paths: Vec<String> = Vec::new();
+        match Container::parse(&container_path) {
+            Ok(container) => {
+                rootfile_paths = container
+                    .rootfiles
+                    .into_iter()
+                    .map(|rootfile| rootfile.full_path)
+                    .collect();
+            }
+            Err(error) => {
+                log::warn!("Could not parse META-INF/container.xml: {}", error);
+            }
         }
+
+        // Resolve the first existing rootfile. Container paths sometimes use
+        // URL-encoded characters, backslashes, or different letter casing than
+        // the extracted files, so resolve them leniently.
+        let mut selected_opf: Option<PathBuf> = None;
+        for rootfile_path in &rootfile_paths {
+            let components = match normalize_href_components(&[], rootfile_path) {
+                Ok(components) if !components.is_empty() => components,
+                Ok(_) => continue,
+                Err(error) => {
+                    log::warn!("Skipping unsafe rootfile path {}: {}", rootfile_path, error);
+                    continue;
+                }
+            };
+            let Some(candidate) = find_case_insensitive(&extract_root_canonical, &components)
+            else {
+                continue;
+            };
+            if !candidate.is_file() {
+                continue;
+            }
+            let canonical = fs::canonicalize(&candidate)?;
+            if !canonical.starts_with(&extract_root_canonical) {
+                return Err(EpubError::PathTraversal(
+                    "OPF path escapes extraction directory".to_string(),
+                ));
+            }
+            selected_opf = Some(canonical);
+            break;
+        }
+        if selected_opf.is_none() {
+            if let Some(fallback) = find_first_opf(&extract_root_canonical) {
+                log::warn!(
+                    "Using OPF fallback scan result: {}",
+                    fallback.display()
+                );
+                selected_opf = Some(fallback);
+            }
+        }
+        let opf_path = selected_opf.ok_or_else(|| {
+            let paths = rootfile_paths.join(", ");
+            EpubError::MissingFile(format!("OPF package document not found ({})", paths))
+        })?;
+        let opf_components = relative_components(&extract_root_canonical, &opf_path);
 
         // Parse OPF package
         let opf = OpfPackage::parse(&opf_path)?;
@@ -203,26 +263,43 @@ impl EpubBook {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "Untitled".to_string());
 
-        let author = opf.metadata.creator.clone().unwrap_or_default();
+        let author = opf.metadata.creator.clone().map(|s| s.trim().to_string()).unwrap_or_default();
 
         // Build manifest lookup
         let manifest = Manifest::from_opf(&opf);
 
         // Parse spine and extract chapters
         let spine = Spine::from_opf(&opf);
+        let opf_dir_components: Vec<String> = opf_components
+            [..opf_components.len().saturating_sub(1)]
+            .to_vec();
         let mut chapters = Vec::with_capacity(spine.itemrefs.len());
 
-        for (index, itemref) in spine.itemrefs.iter().enumerate() {
+        for itemref in &spine.itemrefs {
             let Some((href, media_type)) = manifest.get(&itemref.idref) else {
                 continue; // Skip missing manifest entries
             };
 
-            // Only process XHTML/HTML content
-            if !Self::is_html_content(media_type) {
+            if !Self::is_html_content(media_type, href) {
                 continue;
             }
 
-            let chapter_path = Self::resolve_href(&opf_path, href)?;
+            let components = normalize_href_components(&opf_dir_components, href)?;
+            if components.is_empty() {
+                continue;
+            }
+            let Some(chapter_path) = find_case_insensitive(&extract_root_canonical, &components)
+            else {
+                log::warn!(
+                    "Skipping spine item {} ({}): file is missing",
+                    itemref.idref,
+                    href
+                );
+                continue;
+            };
+            if !chapter_path.is_file() {
+                continue;
+            }
             let chapter_path_canonical = fs::canonicalize(&chapter_path)?;
 
             // Path traversal check
@@ -233,19 +310,26 @@ impl EpubBook {
                 )));
             }
 
-            if !chapter_path_canonical.is_file() {
-                continue;
-            }
-
-            // Read and decode HTML content
-            let html_bytes = fs::read(&chapter_path_canonical)?;
-            let html = Self::decode_html(&html_bytes)?;
+            // Read and decode HTML content; skip unreadable items if others work.
+            let html_bytes = match fs::read(&chapter_path_canonical) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    log::warn!(
+                        "Skipping unreadable spine item {} ({}): {}",
+                        itemref.idref,
+                        href,
+                        error
+                    );
+                    continue;
+                }
+            };
+            let html = Self::decode_html(&html_bytes);
 
             // Extract heading for chapter title
             let heading = Self::extract_heading(&html);
             let chapter_title = heading
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("Chapter {}", index + 1));
+                .unwrap_or_else(|| format!("Chapter {}", chapters.len() + 1));
 
             // Base URL for resource resolution (directory containing the chapter file)
             let base_url = chapter_path_canonical
@@ -280,27 +364,67 @@ impl EpubBook {
     fn extract_epub<P: AsRef<Path>>(epub_path: P, extract_root: &Path) -> Result<()> {
         let file = fs::File::open(epub_path)?;
         let mut archive = ZipArchive::new(file)?;
+        fs::create_dir_all(extract_root)?;
 
         let extract_root_canonical = fs::canonicalize(extract_root)?;
 
         for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
+            let mut entry = match archive.by_index(i) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    // A single unsupported/encrypted entry should not prevent
+                    // reading the rest of the book.
+                    log::warn!("Skipping unreadable ZIP entry {}: {}", i, error);
+                    continue;
+                }
+            };
             let raw_name = entry.name().to_string();
 
-            // Reject percent-encoded traversal/absolute paths before extraction.
+            // Percent-decode names before validation so encoded traversal is caught.
             let decoded_name = percent_encoding::percent_decode_str(&raw_name)
-                .decode_utf8()
-                .map_err(|_| {
-                    EpubError::PathTraversal(format!(
-                        "ZIP entry {} has invalid encoded name",
+                .decode_utf8_lossy()
+                .into_owned();
+            let normalized = decoded_name.replace('\\', "/");
+
+            if normalized.starts_with('/')
+                || has_drive_prefix(&normalized)
+                || normalized
+                    .split('/')
+                    .any(|part| part == ".." || is_drive_component(part))
+            {
+                return Err(EpubError::PathTraversal(format!(
+                    "Unsafe EPUB path: {}",
+                    raw_name
+                )));
+            }
+
+            let mut relative_parts: Vec<&str> = Vec::new();
+            for part in normalized.split('/') {
+                if part.is_empty() || part == "." {
+                    continue;
+                }
+                if part == ".." || is_drive_component(part) {
+                    return Err(EpubError::PathTraversal(format!(
+                        "Unsafe EPUB path: {}",
                         raw_name
-                    ))
-                })?;
-            let decoded_path = Path::new(decoded_name.as_ref());
-            if decoded_path.is_absolute()
-                || decoded_name.starts_with('/')
-                || decoded_name.starts_with('\\')
-                || decoded_name.split(['/', '\\']).any(|part| part == "..")
+                    )));
+                }
+                relative_parts.push(part);
+            }
+            if relative_parts.is_empty() {
+                continue;
+            }
+
+            let mut target_path = extract_root.to_path_buf();
+            for part in &relative_parts {
+                target_path.push(part);
+            }
+
+            let target_parent = target_path.parent().unwrap_or(extract_root);
+            fs::create_dir_all(target_parent)?;
+            let parent_canonical = fs::canonicalize(target_parent)?;
+            if !parent_canonical.starts_with(&extract_root_canonical)
+                && parent_canonical != extract_root_canonical
             {
                 return Err(EpubError::PathTraversal(format!(
                     "Unsafe EPUB path: {}",
@@ -308,89 +432,105 @@ impl EpubBook {
                 )));
             }
 
-            let entry_path = entry.enclosed_name().ok_or_else(|| {
-                EpubError::PathTraversal(format!(
-                    "ZIP entry {} has invalid path",
-                    raw_name
-                ))
-            })?;
-
-            let target_path = extract_root.join(entry_path);
-            let target_canonical = fs::canonicalize(target_path.parent().unwrap_or(extract_root))
-                .unwrap_or_else(|_| extract_root_canonical.clone());
-
-            // Path traversal check: ensure target is within extract_root
-            if !target_canonical.starts_with(&extract_root_canonical)
-                && target_canonical != extract_root_canonical
-            {
-                return Err(EpubError::PathTraversal(format!(
-                    "Unsafe EPUB path: {}",
-                    entry.name()
-                )));
-            }
-
-            if entry.is_dir() {
+            let is_dir = entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
+            if is_dir {
                 fs::create_dir_all(&target_path)?;
             } else {
                 if let Some(parent) = target_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 let mut outfile = fs::File::create(&target_path)?;
-                std::io::copy(&mut entry, &mut outfile)?;
+                if let Err(error) = std::io::copy(&mut entry, &mut outfile) {
+                    log::warn!("Skipping ZIP entry {} after read error: {}", raw_name, error);
+                    drop(outfile);
+                    let _ = fs::remove_file(&target_path);
+                    continue;
+                }
             }
         }
 
         Ok(())
     }
 
-    /// Check if media type is HTML/XHTML content
-    fn is_html_content(media_type: &str) -> bool {
-        matches!(
-            media_type,
-            "application/xhtml+xml" | "text/html" | "application/xml" | "text/xml"
-        )
-    }
+    /// Check if media type (or, when missing, href extension) is HTML/XHTML/SVG content
+    fn is_html_content(media_type: &str, href: &str) -> bool {
+        let normalized_type = media_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let lower_href = href
+            .split(['#', '?'])
+            .next()
+            .unwrap_or(href)
+            .trim()
+            .to_ascii_lowercase();
+        let extension_is_html = lower_href.ends_with(".xhtml")
+            || lower_href.ends_with(".html")
+            || lower_href.ends_with(".htm")
+            || lower_href.ends_with(".xht")
+            || lower_href.ends_with(".svg");
 
-    /// Resolve href relative to OPF file location
-    fn resolve_href(opf_path: &Path, href: &str) -> Result<PathBuf> {
-        // Handle fragment identifiers
-        let href = href.split('#').next().unwrap_or(href);
-        // URL decode
-        let decoded = percent_encoding::percent_decode_str(href).decode_utf8()?;
-        let opf_dir = opf_path.parent().unwrap_or(Path::new(""));
-        Ok(opf_dir.join(decoded.as_ref()))
-    }
-
-    /// Decode HTML bytes with UTF-8 fallback
-    fn decode_html(bytes: &[u8]) -> Result<String> {
-        // Try UTF-8 first
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            return Ok(s.to_string());
+        match normalized_type.as_str() {
+            "application/xhtml+xml"
+            | "text/html"
+            | "application/xml"
+            | "text/xml"
+            | "text/x-oeb1-document"
+            | "image/svg+xml" => true,
+            "" | "application/octet-stream" | "application/xhtml" => extension_is_html,
+            _ => false,
         }
-
-        // Fallback: use encoding_rs to detect and decode
-        let (cow, _encoding_used, _had_errors) = encoding_rs::Encoding::for_label(b"utf-8")
-            .unwrap_or(encoding_rs::WINDOWS_1252)
-            .decode(bytes);
-        Ok(cow.into_owned())
     }
 
-    /// Extract first h1-h3 heading from HTML
+    /// Decode HTML bytes, honoring BOM and declared encodings, never failing on
+    /// malformed input.
+    fn decode_html(bytes: &[u8]) -> String {
+        xml::decode_markup(bytes)
+    }
+
+    /// Extract first h1-h3 heading from HTML.
+    ///
+    /// Uses ASCII-only case folding so byte offsets stay valid even when the
+    /// document contains non-ASCII characters.
     fn extract_heading(html: &str) -> Option<String> {
-        // Simple regex-like extraction for h1-h3 tags
-        let html_lower = html.to_lowercase();
-        for tag in ["<h1", "<h2", "<h3"] {
-            if let Some(start) = html_lower.find(tag) {
-                if let Some(end_tag_start) = html_lower[start..].find('>') {
-                    let content_start = start + end_tag_start + 1;
-                    let closing_tag = format!("</{}>", &tag[1..3]);
-                    if let Some(content_end) = html_lower[content_start..].find(&closing_tag) {
-                        let heading_text = &html[content_start..content_start + content_end];
-                        // Strip any nested tags, then decode XML/HTML entities.
-                        let clean = Self::decode_entities(&Self::strip_tags(heading_text));
-                        return Some(clean.trim().to_string());
+        let html_lower = html.to_ascii_lowercase();
+        for tag in ["h1", "h2", "h3"] {
+            let open = format!("<{}", tag);
+            let mut search_from = 0usize;
+            while let Some(relative) = html_lower[search_from..].find(&open) {
+                let start = search_from + relative;
+                let after_name = start + open.len();
+                let boundary_ok = html_lower[after_name..]
+                    .chars()
+                    .next()
+                    .map(|ch| ch.is_ascii_whitespace() || ch == '>' || ch == '/')
+                    .unwrap_or(false);
+                if !boundary_ok {
+                    search_from = after_name;
+                    continue;
+                }
+                if let Some(gt_relative) = html_lower[start..].find('>') {
+                    let content_start = start + gt_relative + 1;
+                    let closing = format!("</{}", tag);
+                    if let Some(close_relative) = html_lower[content_start..].find(&closing) {
+                        let close_start = content_start + close_relative;
+                        let after_close_name = close_start + closing.len();
+                        let close_ok = html_lower[after_close_name..]
+                            .chars()
+                            .next()
+                            .map(|ch| ch.is_ascii_whitespace() || ch == '>')
+                            .unwrap_or(false);
+                        if close_ok {
+                            let heading_text = &html[content_start..close_start];
+                            let clean =
+                                Self::decode_entities(&Self::strip_tags(heading_text));
+                            return Some(clean.trim().to_string());
+                        }
                     }
                 }
+                search_from = after_name;
             }
         }
         None
@@ -407,24 +547,7 @@ impl EpubBook {
 
             if let Some(semi) = after.find(';') {
                 let entity = &after[..semi];
-                let decoded = match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "nbsp" => Some(' '),
-                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                        u32::from_str_radix(&entity[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                    }
-                    _ if entity.starts_with('#') => entity[1..]
-                        .parse::<u32>()
-                        .ok()
-                        .and_then(char::from_u32),
-                    _ => None,
-                };
+                let decoded = xml::decode_entity(entity, false);
 
                 if let Some(ch) = decoded {
                     result.push(ch);
@@ -457,6 +580,119 @@ impl EpubBook {
     }
 }
 
+/// Normalize a relative EPUB href (`base` + `href`) into safe path components.
+///
+/// Handles URL encoding, query/fragment suffixes, backslashes, `.`/`..`
+/// segments, and rejects paths that escape the extraction root.
+fn normalize_href_components(base: &[String], href: &str) -> Result<Vec<String>> {
+    let without_fragment = href.split('#').next().unwrap_or(href);
+    let without_query = without_fragment.split('?').next().unwrap_or(without_fragment);
+    let decoded = percent_encoding::percent_decode_str(without_query).decode_utf8_lossy();
+    let normalized = decoded.replace('\\', "/");
+
+    let mut components: Vec<String> = base.to_vec();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                if components.pop().is_none() {
+                    return Err(EpubError::PathTraversal(format!(
+                        "Unsafe EPUB href: {}",
+                        href
+                    )));
+                }
+            }
+            other => {
+                if is_drive_component(other) {
+                    return Err(EpubError::PathTraversal(format!(
+                        "Unsafe EPUB href: {}",
+                        href
+                    )));
+                }
+                components.push(other.to_string());
+            }
+        }
+    }
+    Ok(components)
+}
+
+/// Locate a path under `root` matching `components`, falling back to a
+/// case-insensitive directory walk when the exact path does not exist.
+fn find_case_insensitive(root: &Path, components: &[String]) -> Option<PathBuf> {
+    let mut current = root.to_path_buf();
+    for component in components {
+        let direct = current.join(component);
+        if direct.exists() {
+            current = direct;
+            continue;
+        }
+        let target = component.to_lowercase();
+        let mut found: Option<PathBuf> = None;
+        if let Ok(entries) = fs::read_dir(&current) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().to_lowercase() == target {
+                    found = Some(entry.path());
+                    break;
+                }
+            }
+        }
+        current = found?;
+    }
+    Some(current)
+}
+
+fn has_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_drive_component(component: &str) -> bool {
+    let bytes = component.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Find the first `.opf` file under `root` (breadth-first, deterministic order)
+/// for EPUBs whose `META-INF/container.xml` is missing or points nowhere.
+fn find_first_opf(root: &Path) -> Option<PathBuf> {
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
+        std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0));
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for path in children {
+            if path.is_dir() {
+                if depth < 8 {
+                    queue.push_back((path, depth + 1));
+                }
+            } else if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("opf"))
+                .unwrap_or(false)
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Convert an absolute path under `root` into relative path components.
+fn relative_components(root: &Path, path: &Path) -> Vec<String> {
+    path.strip_prefix(root)
+        .map(|relative| {
+            relative
+                .components()
+                .filter_map(|component| component.as_os_str().to_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Characters that must be percent-encoded inside a `file://` URL path.
 const URL_PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
     .add(b' ')
@@ -472,7 +708,7 @@ const URL_PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONT
 
 /// Convert a directory path into a `file:///.../` URL ending in a slash, so
 /// WebView-style base URLs resolve relative resources inside the directory.
-fn path_to_file_url(dir: &Path) -> String {
+pub fn path_to_file_url(dir: &Path) -> String {
     let raw_path = dir.to_string_lossy();
     // Windows `fs::canonicalize` returns verbatim paths like `\\?\C:\...`;
     // strip that prefix so the URL stays `file:///C:/.../`.
@@ -739,32 +975,14 @@ mod tests {
             .unwrap();
         zip.write_all(b"application/epub+zip").unwrap();
 
-        // No META-INF/container.xml
-
-        zip.start_file("OEBPS/content.opf", FileOptions::default()).unwrap();
-        zip.write_all(
-            br#"<?xml version="1.0" encoding="UTF-8"?>
-<package version="3.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:title>Test</dc:title>
-    <dc:identifier id="bookid">test</dc:identifier>
-  </metadata>
-  <manifest>
-    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
-  </manifest>
-  <spine>
-    <itemref idref="ch1"/>
-  </spine>
-</package>"#,
-        ).unwrap();
-
-        zip.start_file("OEBPS/ch1.xhtml", FileOptions::default()).unwrap();
-        zip.write_all(b"<html><body><h1>Chapter</h1></body></html>").unwrap();
-
+        // No META-INF/container.xml and no OPF package document anywhere.
         zip.finish().unwrap();
 
         let result = EpubBook::open(&epub_path);
-        assert!(matches!(result, Err(EpubError::Io(_)) | Err(EpubError::InvalidStructure(_))));
+        assert!(matches!(
+            result,
+            Err(EpubError::Io(_)) | Err(EpubError::InvalidStructure(_)) | Err(EpubError::MissingFile(_))
+        ));
     }
 
     #[test]
@@ -1160,6 +1378,269 @@ mod tests {
         assert_eq!(book.title, "EPUB 2 Book");
         assert_eq!(book.author, "EPUB 2 Author");
         assert_eq!(book.chapters.len(), 1);
+    }
+
+    fn write_epub(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        for (name, data) in entries {
+            zip.start_file(*name, FileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn minimal_opf(manifest: &str, spine: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<package version="3.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Format Test</dc:title>
+    <dc:creator>Test Author</dc:creator>
+    <dc:identifier id="bookid">test</dc:identifier>
+  </metadata>
+  <manifest>{}</manifest>
+  <spine>{}</spine>
+</package>"#,
+            manifest, spine
+        )
+        .into_bytes()
+    }
+
+    fn container_xml(rootfile: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="{}" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+            rootfile
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn test_missing_spine_item_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub_path = dir.path().join("missing_spine.epub");
+        let opf = minimal_opf(
+            r#"<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+               <item id="missing" href="missing.xhtml" media-type="application/xhtml+xml"/>
+               <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref idref="ch1"/><itemref idref="missing"/><itemref idref="ch2"/>"#,
+        );
+        let container = container_xml("OEBPS/content.opf");
+        write_epub(
+            &epub_path,
+            &[
+                ("META-INF/container.xml", &container),
+                ("OEBPS/content.opf", &opf),
+                ("OEBPS/ch1.xhtml", b"<html><body><h1>First</h1></body></html>"),
+                ("OEBPS/ch2.xhtml", b"<html><body><h1>Second</h1></body></html>"),
+            ],
+        );
+
+        let book = EpubBook::open(&epub_path).unwrap();
+        assert_eq!(book.chapters.len(), 2);
+        assert_eq!(book.chapters[0].title, "First");
+        assert_eq!(book.chapters[1].title, "Second");
+    }
+
+    #[test]
+    fn test_itemref_missing_idref_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub_path = dir.path().join("bad_itemref.epub");
+        let opf = minimal_opf(
+            r#"<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref/><itemref idref="ch1"/>"#,
+        );
+        let container = container_xml("OEBPS/content.opf");
+        write_epub(
+            &epub_path,
+            &[
+                ("META-INF/container.xml", &container),
+                ("OEBPS/content.opf", &opf),
+                ("OEBPS/ch1.xhtml", b"<html><body><h1>Only</h1></body></html>"),
+            ],
+        );
+
+        let book = EpubBook::open(&epub_path).unwrap();
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].title, "Only");
+    }
+
+    #[test]
+    fn test_media_type_with_parameters_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub_path = dir.path().join("media_type_param.epub");
+        let opf = minimal_opf(
+            r#"<item id="ch1" href="ch1.xhtml" media-type="APPLICATION/XHTML+XML; charset=utf-8"/>"#,
+            r#"<itemref idref="ch1"/>"#,
+        );
+        let container = container_xml("OEBPS/content.opf");
+        write_epub(
+            &epub_path,
+            &[
+                ("META-INF/container.xml", &container),
+                ("OEBPS/content.opf", &opf),
+                ("OEBPS/ch1.xhtml", b"<html><body><h1>Param</h1></body></html>"),
+            ],
+        );
+
+        let book = EpubBook::open(&epub_path).unwrap();
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].title, "Param");
+    }
+
+    #[test]
+    fn test_opf_doctype_and_html_entities_are_sanitized() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub_path = dir.path().join("entities.epub");
+        let opf = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE package>
+<package version="3.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Test&nbsp;Book &copy; 2026</dc:title>
+    <dc:creator>Jane &amp; Co</dc:creator>
+    <dc:identifier id="bookid">test</dc:identifier>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine><itemref idref="ch1"/></spine>
+</package>"#;
+        let container = container_xml("OEBPS/content.opf");
+        write_epub(
+            &epub_path,
+            &[
+                ("META-INF/container.xml", &container),
+                ("OEBPS/content.opf", opf),
+                ("OEBPS/ch1.xhtml", b"<html><body><h1>Entities</h1></body></html>"),
+            ],
+        );
+
+        let book = EpubBook::open(&epub_path).unwrap();
+        assert_eq!(book.title, "Test\u{00A0}Book \u{00A9} 2026");
+        assert_eq!(book.author, "Jane & Co");
+    }
+
+    #[test]
+    fn test_chapter_declared_encoding_is_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub_path = dir.path().join("encoding.epub");
+        let opf = minimal_opf(
+            r#"<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref idref="ch1"/>"#,
+        );
+        let container = container_xml("OEBPS/content.opf");
+        let chapter: &[u8] =
+            b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><html><body><h1>Caf\xe9</h1><p>na\xefve</p></body></html>";
+        write_epub(
+            &epub_path,
+            &[
+                ("META-INF/container.xml", &container),
+                ("OEBPS/content.opf", &opf),
+                ("OEBPS/ch1.xhtml", chapter),
+            ],
+        );
+
+        let book = EpubBook::open(&epub_path).unwrap();
+        assert_eq!(book.chapters[0].title, "Caf\u{00E9}");
+        assert!(book.chapters[0].html.contains("na\u{00EF}ve"));
+    }
+
+    #[test]
+    fn test_extract_heading_handles_unicode_before_heading() {
+        let html = "<html><body><p>İstanbul 🚀</p><h1>Über Titel</h1></body></html>";
+        assert_eq!(EpubBook::extract_heading(html), Some("Über Titel".to_string()));
+
+        let heading_text = "<h2 class=\"x\">A &amp; B</h2>";
+        assert_eq!(
+            EpubBook::extract_heading(heading_text),
+            Some("A & B".to_string())
+        );
+    }
+
+    #[test]
+    fn test_case_mismatch_and_percent_encoded_href_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub_path = dir.path().join("case.epub");
+        let opf = minimal_opf(
+            r#"<item id="ch1" href="text/chapter%201.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref idref="ch1"/>"#,
+        );
+        let container = container_xml("oebps/CONTENT.opf");
+        write_epub(
+            &epub_path,
+            &[
+                ("META-INF/container.xml", &container),
+                ("OEBPS/content.opf", &opf),
+                ("OEBPS/Text/Chapter 1.xhtml", b"<html><body><h1>Case</h1></body></html>"),
+            ],
+        );
+
+        let book = EpubBook::open(&epub_path).unwrap();
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].title, "Case");
+    }
+
+    #[test]
+    fn test_prefixed_opf_with_bom_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub_path = dir.path().join("prefixed.epub");
+        let mut opf = vec![0xEF, 0xBB, 0xBF];
+        opf.extend_from_slice(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<opf:package version="3.0" xmlns:opf="http://www.idpf.org/2007/opf"
+             xmlns:dc="http://purl.org/dc/elements/1.1/" unique-identifier="bookid">
+  <opf:metadata>
+    <dc:title>Prefixed Book</dc:title>
+    <dc:creator>Prefixed Author</dc:creator>
+    <dc:identifier id="bookid">test</dc:identifier>
+  </opf:metadata>
+  <opf:manifest>
+    <opf:item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+  </opf:manifest>
+  <opf:spine><opf:itemref idref="ch1"/></opf:spine>
+</opf:package>"#,
+        );
+        let container = container_xml("OEBPS/content.opf");
+        write_epub(
+            &epub_path,
+            &[
+                ("META-INF/container.xml", &container),
+                ("OEBPS/content.opf", &opf),
+                ("OEBPS/ch1.xhtml", b"<html><body><h1>Prefixed</h1></body></html>"),
+            ],
+        );
+
+        let book = EpubBook::open(&epub_path).unwrap();
+        assert_eq!(book.title, "Prefixed Book");
+        assert_eq!(book.author, "Prefixed Author");
+        assert_eq!(book.chapters[0].title, "Prefixed");
+    }
+
+    #[test]
+    fn test_missing_container_falls_back_to_opf_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub_path = dir.path().join("no_container.epub");
+        let opf = minimal_opf(
+            r#"<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref idref="ch1"/>"#,
+        );
+        write_epub(
+            &epub_path,
+            &[
+                ("OEBPS/content.opf", &opf),
+                ("OEBPS/ch1.xhtml", b"<html><body><h1>Fallback</h1></body></html>"),
+            ],
+        );
+
+        let book = EpubBook::open(&epub_path).unwrap();
+        assert_eq!(book.title, "Format Test");
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].title, "Fallback");
     }
 
     #[test]
