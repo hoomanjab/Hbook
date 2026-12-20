@@ -41,14 +41,20 @@ static ANDROID_STORE: OnceCell<AndroidStore> = OnceCell::new();
 /// Must be called from the JVM with a valid `JNIEnv` for the current thread.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeInitStore(
-    _env: JNIEnv,
+    env: JNIEnv,
     _class: JClass,
 ) {
     // Initialize Android logger first
     init_android_logger();
 
-    // Initialize the store
-    let store = AndroidStore::new();
+    // Initialize the store, wiring SharedPreferences callbacks through JNI.
+    let store = match env.get_java_vm() {
+        Ok(vm) => AndroidStore::with_bridge(std::sync::Arc::new(store::KotlinStoreBridge::new(vm))),
+        Err(e) => {
+            log::warn!("JNI bridge unavailable, using in-memory store fallback: {}", e);
+            AndroidStore::new()
+        }
+    };
     let _ = ANDROID_STORE.set(store);
 
     log::info!("Hbook JNI initialized");
