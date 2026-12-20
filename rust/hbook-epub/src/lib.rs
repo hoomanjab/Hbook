@@ -94,7 +94,9 @@ pub struct EpubBook {
     pub chapters: Vec<EpubChapter>,
     /// Extracted archive directory, retained for the book's lifetime so
     /// chapter `base_url` resources (images, stylesheets) stay readable.
-    _extract_dir: Arc<TempDir>,
+    /// `None` when the caller manages the extraction directory via
+    /// [`EpubBook::open_in`].
+    _extract_dir: Option<Arc<TempDir>>,
 }
 
 impl PartialEq for EpubBook {
@@ -130,12 +132,41 @@ impl EpubBook {
     /// # Ok::<(), hbook_epub::EpubError>(())
     /// ```
     pub fn open<P: AsRef<Path>>(epub_path: P) -> Result<Self> {
-        let epub_path = epub_path.as_ref();
-
         // Create a temporary extraction directory; the returned book keeps it
         // alive until it is dropped so relative resource URLs keep working.
         let extract_dir = Arc::new(tempfile::tempdir()?);
-        let extract_root = extract_dir.path();
+        let mut book = Self::open_in(epub_path, extract_dir.path())?;
+        book._extract_dir = Some(extract_dir);
+        Ok(book)
+    }
+
+    /// Open and parse an EPUB file, extracting into a caller-owned directory.
+    ///
+    /// Unlike [`EpubBook::open`], this never creates a temporary directory and
+    /// never deletes `extract_dir`; the directory is created if missing and
+    /// its lifetime is managed by the caller. This is required on Android,
+    /// where the app cache directory is the only reliable writable location
+    /// for chapter resources referenced through `file:///` base URLs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `EpubError` if the EPUB is invalid, corrupted, contains
+    /// malicious path traversal attempts, or if `extract_dir` cannot be
+    /// created or written.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use hbook_epub::EpubBook;
+    /// use std::path::Path;
+    ///
+    /// let book = EpubBook::open_in(Path::new("book.epub"), Path::new("/tmp/books/1"))?;
+    /// # Ok::<(), hbook_epub::EpubError>(())
+    /// ```
+    pub fn open_in<P: AsRef<Path>, Q: AsRef<Path>>(epub_path: P, extract_dir: Q) -> Result<Self> {
+        let epub_path = epub_path.as_ref();
+        let extract_root = extract_dir.as_ref();
+        fs::create_dir_all(extract_root)?;
 
         // Extract EPUB with path traversal protection
         Self::extract_epub(epub_path, extract_root)?;
@@ -241,7 +272,7 @@ impl EpubBook {
             title,
             author,
             chapters,
-            _extract_dir: extract_dir,
+            _extract_dir: None,
         })
     }
 
@@ -601,6 +632,31 @@ mod tests {
 
         let extract_path = base_url_to_path(base_url);
         assert!(extract_path.is_dir(), "extraction dir was removed: {}", extract_path.display());
+        assert!(extract_path.join("chapter1.xhtml").is_file());
+    }
+
+    #[test]
+    fn test_open_in_uses_caller_directory() {
+        let dir = create_test_epub();
+        let epub_path = dir.path().join("test.epub");
+        let extract_parent = tempfile::tempdir().unwrap();
+        let extract_dir = extract_parent.path().join("book-content");
+
+        let book = EpubBook::open_in(&epub_path, &extract_dir).unwrap();
+        assert_eq!(book.title, "Test Book");
+        assert_eq!(book.chapters.len(), 2);
+        let base_url = &book.chapters[0].base_url;
+        assert!(base_url.starts_with("file:///"), "unexpected base url: {}", base_url);
+        assert!(
+            base_url.contains("book-content/OEBPS/"),
+            "base url must point into the caller's directory: {}",
+            base_url
+        );
+        let extract_path = base_url_to_path(base_url);
+        assert!(extract_path.join("chapter1.xhtml").is_file());
+
+        drop(book);
+        assert!(extract_dir.is_dir(), "caller-owned extraction dir must survive drop");
         assert!(extract_path.join("chapter1.xhtml").is_file());
     }
 

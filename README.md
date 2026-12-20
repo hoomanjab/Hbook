@@ -33,4 +33,4 @@ python design-system/build_tokens.py --check  # verify sync + contrast
 
 - On-device validation is still pending for TalkBack behavior, Persian shaping and quote-card rendering, system font scale/IME/cutout handling, and real EPUB rendering in the WebView.
 - EPUB navigation follows OPF spine order; EPUB3 nav/NCX labels are not parsed yet, and pagination is continuous WebView scrolling.
-- The legacy Kotlin reader path is still the active runtime path; the Rust core is compiled, tested, and ready for the parity switch.
+- EPUB parsing now runs in the Rust core through `HbookJni` (with the legacy Kotlin loader kept as a runtime fallback); reading progress and marks still use the legacy Kotlin `ReaderStore` until the Rust store bridge is wired.

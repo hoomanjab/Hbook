@@ -89,6 +89,38 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeOpenEpub(
     })
 }
 
+/// Open an EPUB file, extracting into a caller-owned directory, and return a handle
+///
+/// Unlike `nativeOpenEpub`, the extraction directory is not a temporary
+/// directory owned by the Rust book: it is created if needed and persists
+/// after the handle is freed (Android app cache directory).
+///
+/// # Safety
+/// Must be called from the JVM with a valid `JNIEnv`; `path` and `extract_dir`
+/// must be valid `java.lang.String` references.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeOpenEpubIn(
+    env: JNIEnv,
+    _class: JClass,
+    path: JString,
+    extract_dir: JString,
+) -> jlong {
+    crate::jni_fn_long!(env, _class, |env| -> Result<jlong, String> {
+        let path_str = env.get_string(&path)
+            .map_err(|e| format!("Invalid path string: {}", e))?
+            .to_string_lossy()
+            .to_string();
+        let dir_str = env.get_string(&extract_dir)
+            .map_err(|e| format!("Invalid extract directory string: {}", e))?
+            .to_string_lossy()
+            .to_string();
+
+        let book = EpubBook::open_in(&path_str, &dir_str).map_err(|e| e.to_string())?;
+        let boxed = Box::new(book);
+        Ok(Box::into_raw(boxed) as jlong)
+    })
+}
+
 /// Free an EPUB book handle
 ///
 /// # Safety

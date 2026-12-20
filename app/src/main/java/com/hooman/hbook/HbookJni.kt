@@ -44,6 +44,9 @@ class HbookJni {
         external fun nativeOpenEpub(path: String): Long
 
         @JvmStatic
+        external fun nativeOpenEpubIn(path: String, extractDir: String): Long
+
+        @JvmStatic
         external fun nativeFreeEpub(handle: Long)
 
         @JvmStatic

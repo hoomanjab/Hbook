@@ -537,7 +537,12 @@ class MainActivity : AppCompatActivity() {
         val appContext = applicationContext
         Thread({
             try {
-                val parsed = EpubBook.open(appContext, uri)
+                val parsed = try {
+                    RustEpub.open(appContext, uri)
+                } catch (t: Throwable) {
+                    Log.w("Hbook", "Rust EPUB loader failed; using Kotlin loader", t)
+                    EpubBook.open(appContext, uri)
+                }
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     loadingBook = false
