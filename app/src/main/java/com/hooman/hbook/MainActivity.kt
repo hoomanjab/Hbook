@@ -87,6 +87,7 @@ class MainActivity : AppCompatActivity() {
     private var lastScrollY = 0
     private var pendingScrollY = 0
     private var suppressScroll = false
+    private val progressSaver = Runnable { persistProgress() }
 
     private var liveSelection = ""
     private var lastPromptedSelection = ""
@@ -166,6 +167,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        persistProgress()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         clearNotice()
         destroyWeb()
@@ -182,6 +188,7 @@ class MainActivity : AppCompatActivity() {
         val old = web
         web = null
         if (old != null) {
+            old.removeCallbacks(progressSaver)
             old.removeJavascriptInterface("Hbook")
             (old.parent as? ViewGroup)?.removeView(old)
             old.stopLoading()
@@ -206,6 +213,7 @@ class MainActivity : AppCompatActivity() {
     // ---------------------------------------------------------------------
 
     private fun buildHome() {
+        persistProgress()
         removeOverlayImmediate()
         clearNotice()
         screen = Screen.HOME
@@ -608,7 +616,7 @@ class MainActivity : AppCompatActivity() {
             setOnScrollChangeListener { _, _, y, _, _ ->
                 if (!suppressScroll && web === this) {
                     lastScrollY = y
-                    if (bookKey.isNotEmpty()) store.saveProgress(bookKey, chapterIndex, y)
+                    if (bookKey.isNotEmpty()) scheduleProgressSave()
                 }
             }
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -648,6 +656,24 @@ class MainActivity : AppCompatActivity() {
 
         val restored = (scrollOverride ?: store.scroll(bookKey)).coerceAtLeast(0)
         loadChapter(restored)
+    }
+
+    /** Debounce scroll persistence: one write after scrolling settles instead of per frame. */
+    private fun scheduleProgressSave() {
+        val wv = web ?: return
+        wv.removeCallbacks(progressSaver)
+        wv.postDelayed(progressSaver, 300L)
+    }
+
+    private fun cancelPendingProgressSave() {
+        web?.removeCallbacks(progressSaver)
+    }
+
+    private fun persistProgress() {
+        web?.removeCallbacks(progressSaver)
+        if (screen == Screen.READER && book != null && bookKey.isNotEmpty()) {
+            store.saveProgress(bookKey, chapterIndex, lastScrollY)
+        }
     }
 
     private fun buildReaderTopBar(b: EpubBook, t: ThemeTokens.PaperTheme): View {
@@ -813,6 +839,7 @@ class MainActivity : AppCompatActivity() {
         val b = book ?: return
         val next = (chapterIndex + delta).coerceIn(0, b.chapters.lastIndex)
         if (next == chapterIndex) return
+        cancelPendingProgressSave()
         chapterIndex = next
         store.saveProgress(bookKey, chapterIndex, 0)
         lastScrollY = 0
@@ -1790,6 +1817,7 @@ class MainActivity : AppCompatActivity() {
                 "Chapter ${index + 1}, ${chapter.title}" + if (active) ", current" else ""
             )
             row.bindHbookClick {
+                cancelPendingProgressSave()
                 chapterIndex = index
                 store.saveProgress(bookKey, chapterIndex, 0)
                 lastScrollY = 0
