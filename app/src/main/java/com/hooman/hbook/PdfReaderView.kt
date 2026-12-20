@@ -218,7 +218,7 @@ class PdfReaderView(
         setBackgroundColor(theme.bg)
         inner.setBackgroundColor(theme.bg)
         for (image in pageViews) {
-            image.background = roundedBg(theme.surface, ThemeTokens.radiusSm, theme.border, 1)
+            image.background = context.roundedBg(theme.surface, ThemeTokens.radiusSm, theme.border, 1)
         }
     }
 
