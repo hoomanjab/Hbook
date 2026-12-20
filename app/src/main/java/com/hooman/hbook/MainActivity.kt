@@ -50,7 +50,7 @@ class MainActivity : AppCompatActivity() {
 
     private data class MarkEntry(val type: String, val text: String, val note: String)
 
-    private val store by lazy { ReaderStore(this) }
+    private val store by lazy { RustStore(this) }
     private var book: EpubBook? = null
     private var bookKey = ""
     private var chapterIndex = 0

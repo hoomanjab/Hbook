@@ -33,4 +33,5 @@ python design-system/build_tokens.py --check  # verify sync + contrast
 
 - On-device validation is still pending for TalkBack behavior, Persian shaping and quote-card rendering, system font scale/IME/cutout handling, and real EPUB rendering in the WebView.
 - EPUB navigation follows OPF spine order; EPUB3 nav/NCX labels are not parsed yet, and pagination is continuous WebView scrolling.
-- EPUB parsing now runs in the Rust core through `HbookJni` (with the legacy Kotlin loader kept as a runtime fallback); reading progress and marks still go through the legacy Kotlin `ReaderStore` until the UI is switched to the Rust store bridge (which now persists to the same `hbook_reader` SharedPreferences keys and TSV mark format).
+- Reading progress and marks use the Rust store through `HbookJni` (`RustStore`), which forwards persistence to the legacy `hbook_reader` SharedPreferences keys and TSV mark format, so data stays compatible with the Kotlin `ReaderStore` fallback. EPUB loading (`RustEpub`) similarly falls back to `EpubBook` if the native library or parser fails.
+- Quote-card layout and rendering still run in Kotlin (`QuoteCardRenderer` with Android `StaticLayout`/Canvas) rather than the Rust `hbook-quote` layout pass, which only approximates platform text measurement and would regress RTL shaping, tracking, and auto-fit fidelity.
