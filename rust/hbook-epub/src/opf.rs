@@ -2,7 +2,25 @@
 
 use std::path::Path;
 use xmltree::{Element, XMLNode};
+use crate::xml;
 use crate::{EpubError, Result, ManifestItem};
+
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// Collect all descendant text content of an element.
+fn element_text(elem: &Element) -> String {
+    let mut out = String::new();
+    for child in &elem.children {
+        match child {
+            XMLNode::Text(text) | XMLNode::CData(text) => out.push_str(text),
+            XMLNode::Element(child_elem) => out.push_str(&element_text(child_elem)),
+            _ => {}
+        }
+    }
+    out
+}
 
 /// Parsed OPF package document
 #[derive(Debug, Clone, PartialEq)]
@@ -84,11 +102,10 @@ pub struct GuideReference {
 impl OpfPackage {
     /// Parse OPF package from file
     pub fn parse<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let root = Element::parse(file)?;
+        let root = xml::parse_file(path)?;
 
         // Verify root element
-        if root.name != "package" {
+        if local_name(&root.name) != "package" {
             return Err(EpubError::InvalidStructure(
                 "OPF root element is not <package>".to_string(),
             ));
@@ -117,8 +134,12 @@ impl OpfPackage {
 
         for child in &root.children {
             if let XMLNode::Element(elem) = child {
-                match elem.name.as_str() {
-                    "metadata" => metadata = Self::parse_metadata(elem)?,
+                match local_name(&elem.name) {
+                    "metadata" => {
+                        if let Ok(parsed) = Self::parse_metadata(elem) {
+                            metadata = parsed;
+                        }
+                    }
                     "manifest" => manifest_items = Self::parse_manifest(elem)?,
                     "spine" => spine = Self::parse_spine(elem)?,
                     "guide" => guide = Self::parse_guide(elem)?,
@@ -141,63 +162,80 @@ impl OpfPackage {
     /// Parse metadata section
     fn parse_metadata(elem: &Element) -> Result<Metadata> {
         let mut metadata = Metadata::default();
+        let mut titles: Vec<String> = Vec::new();
+        let mut creators: Vec<String> = Vec::new();
 
         for child in &elem.children {
             if let XMLNode::Element(child_elem) = child {
                 // Handle namespaced elements (dc:title, etc.)
-                let local_name = child_elem
-                    .name
-                    .split(':')
-                    .next_back()
-                    .unwrap_or(&child_elem.name);
+                let local_name = local_name(&child_elem.name);
 
-                let text = child_elem
-                    .children
-                    .iter()
-                    .filter_map(|c| {
-                        if let xmltree::XMLNode::Text(t) = c {
-                            Some(t.clone())
-                        } else {
-                            None
+                let text = element_text(child_elem);
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() {
+                    if local_name == "meta" {
+                        if let Some(cover) = meta_cover_id(child_elem) {
+                            metadata.cover_id = Some(cover);
                         }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("");
+                    }
+                    continue;
+                }
 
                 match local_name {
-                    "title" => metadata.title = Some(text.trim().to_string()),
-                    "creator" => metadata.creator = Some(text.trim().to_string()),
-                    "language" => metadata.language = Some(text.trim().to_string()),
-                    "identifier" => metadata.identifier = Some(text.trim().to_string()),
-                    "publisher" => metadata.publisher = Some(text.trim().to_string()),
-                    "date" => metadata.date = Some(text.trim().to_string()),
-                    "description" => metadata.description = Some(text.trim().to_string()),
-                    "subject" => metadata.subject.push(text.trim().to_string()),
-                    "contributor" => metadata.contributor.push(text.trim().to_string()),
-                    "rights" => metadata.rights = Some(text.trim().to_string()),
+                    "title" => titles.push(trimmed),
+                    "creator" => creators.push(trimmed),
+                    "language" => {
+                        if metadata.language.is_none() {
+                            metadata.language = Some(trimmed);
+                        }
+                    }
+                    "identifier" => {
+                        if metadata.identifier.is_none() {
+                            metadata.identifier = Some(trimmed);
+                        }
+                    }
+                    "publisher" => {
+                        if metadata.publisher.is_none() {
+                            metadata.publisher = Some(trimmed);
+                        }
+                    }
+                    "date" => {
+                        if metadata.date.is_none() {
+                            metadata.date = Some(trimmed);
+                        }
+                    }
+                    "description" => {
+                        if metadata.description.is_none() {
+                            metadata.description = Some(trimmed);
+                        }
+                    }
+                    "subject" => metadata.subject.push(trimmed),
+                    "contributor" => metadata.contributor.push(trimmed),
+                    "rights" => {
+                        if metadata.rights.is_none() {
+                            metadata.rights = Some(trimmed);
+                        }
+                    }
                     "cover" => {
-                        // Cover can be in meta element with name="cover"
-                        if child_elem.attributes.get("name") == Some(&"cover".to_string()) {
-                            metadata.cover_id = child_elem
-                                .attributes
-                                .get("content")
-                                .cloned()
-                                .or_else(|| child_elem.attributes.get("value").cloned());
+                        if let Some(cover) = meta_cover_id(child_elem) {
+                            metadata.cover_id = Some(cover);
                         }
                     }
                     "meta" => {
-                        // Handle meta elements for cover, etc.
-                        if child_elem.attributes.get("name") == Some(&"cover".to_string()) {
-                            metadata.cover_id = child_elem
-                                .attributes
-                                .get("content")
-                                .cloned()
-                                .or_else(|| child_elem.attributes.get("value").cloned());
+                        if let Some(cover) = meta_cover_id(child_elem) {
+                            metadata.cover_id = Some(cover);
                         }
                     }
                     _ => {}
                 }
             }
+        }
+
+        if let Some(title) = titles.into_iter().next() {
+            metadata.title = Some(title);
+        }
+        if !creators.is_empty() {
+            metadata.creator = Some(creators.join(", "));
         }
 
         Ok(metadata)
@@ -209,7 +247,7 @@ impl OpfPackage {
 
         for child in &elem.children {
             if let XMLNode::Element(item_elem) = child {
-                if item_elem.name == "item" {
+                if local_name(&item_elem.name) == "item" {
                     if let Some(item) = ManifestItem::from_element(item_elem) {
                         items.push(item);
                     }
@@ -232,21 +270,25 @@ impl OpfPackage {
 
         for child in &elem.children {
             if let XMLNode::Element(itemref_elem) = child {
-                if itemref_elem.name == "itemref" {
-                    let idref = itemref_elem
+                if local_name(&itemref_elem.name) == "itemref" {
+                    let Some(idref) = itemref_elem
                         .attributes
                         .get("idref")
-                        .cloned()
-                        .ok_or_else(|| {
-                            EpubError::InvalidStructure(
-                                "itemref missing idref attribute".to_string(),
-                            )
-                        })?;
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        // Skip malformed itemref instead of rejecting the book.
+                        log::warn!("Skipping OPF spine itemref without idref");
+                        continue;
+                    };
 
                     let linear = itemref_elem
                         .attributes
                         .get("linear")
-                        .map(|v| v == "yes" || v == "true")
+                        .map(|v| {
+                            let value = v.trim().to_ascii_lowercase();
+                            value == "yes" || value == "true"
+                        })
                         .unwrap_or(true);
 
                     spine.itemrefs.push(SpineItemRef {
@@ -268,7 +310,7 @@ impl OpfPackage {
 
         for child in &elem.children {
             if let XMLNode::Element(ref_elem) = child {
-                if ref_elem.name == "reference" {
+                if local_name(&ref_elem.name) == "reference" {
                     let type_ = ref_elem
                         .attributes
                         .get("type")
@@ -302,7 +344,15 @@ impl OpfPackage {
                 let type_ = landmark_elem
                     .attributes
                     .get("type")
-                    .cloned()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| {
+                        landmark_elem
+                            .attributes
+                            .get("epub:type")
+                            .map(|v| v.trim().to_string())
+                            .filter(|v| !v.is_empty())
+                    })
                     .unwrap_or_default();
                 let title = landmark_elem
                     .attributes
@@ -314,13 +364,47 @@ impl OpfPackage {
                     .get("href")
                     .cloned()
                     .unwrap_or_default();
-
-                guide.push(GuideReference { type_, title, href });
+                if !href.is_empty() {
+                    guide.push(GuideReference { type_, title, href });
+                }
+                // EPUB 3 landmarks nest the anchors inside <li> elements.
+                for nested in &landmark_elem.children {
+                    if let XMLNode::Element(nested_elem) = nested {
+                        let href = nested_elem
+                            .attributes
+                            .get("href")
+                            .cloned()
+                            .unwrap_or_default();
+                        if href.is_empty() {
+                            continue;
+                        }
+                        let type_ = nested_elem
+                            .attributes
+                            .get("type")
+                            .cloned()
+                            .or_else(|| nested_elem.attributes.get("epub:type").cloned())
+                            .unwrap_or_default();
+                        let title = element_text(nested_elem).trim().to_string();
+                        guide.push(GuideReference { type_, title, href });
+                    }
+                }
             }
         }
 
         Ok(guide)
     }
+}
+
+/// Extract a cover image manifest ID from an OPF `<meta>` or `<cover>` element.
+fn meta_cover_id(elem: &Element) -> Option<String> {
+    let name = elem.attributes.get("name").map(String::as_str)?;
+    if name != "cover" {
+        return None;
+    }
+    elem.attributes
+        .get("content")
+        .or_else(|| elem.attributes.get("value"))
+        .cloned()
 }
 
 #[cfg(test)]

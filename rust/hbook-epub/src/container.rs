@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use xmltree::{Element, XMLNode};
+use crate::xml;
 use crate::{EpubError, Result};
 
 /// Represents the container.xml file which points to the OPF package document
@@ -23,11 +24,10 @@ pub struct Rootfile {
 impl Container {
     /// Parse container.xml from the given path
     pub fn parse<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let root = Element::parse(file)?;
+        let root = xml::parse_file(path)?;
 
-        // Verify root element
-        if root.name != "container" {
+        // Verify root element (xmltree exposes local names without prefixes)
+        if local_name(&root.name) != "container" {
             return Err(EpubError::InvalidStructure(
                 "container.xml root element is not <container>".to_string(),
             ));
@@ -35,41 +35,9 @@ impl Container {
 
         let mut rootfiles = Vec::new();
 
-        // Find rootfiles element
-        for child in &root.children {
-            if let XMLNode::Element(elem) = child {
-                if elem.name == "rootfiles" {
-                    for rootfile_child in &elem.children {
-                        if let XMLNode::Element(rf_elem) = rootfile_child {
-                            if rf_elem.name == "rootfile" {
-                                let full_path = rf_elem
-                                    .attributes
-                                    .get("full-path")
-                                    .cloned()
-                                    .ok_or_else(|| {
-                                        EpubError::InvalidStructure(
-                                            "rootfile missing full-path attribute".to_string(),
-                                        )
-                                    })?;
-
-                                let media_type = rf_elem
-                                    .attributes
-                                    .get("media-type")
-                                    .cloned()
-                                    .unwrap_or_else(|| {
-                                        "application/oebps-package+xml".to_string()
-                                    });
-
-                                rootfiles.push(Rootfile {
-                                    full_path,
-                                    media_type,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Walk descendants so namespace prefixes or unexpected wrapper
+        // elements do not hide the <rootfile> entries.
+        collect_rootfiles(&root, &mut rootfiles);
 
         if rootfiles.is_empty() {
             return Err(EpubError::InvalidStructure(
@@ -78,6 +46,37 @@ impl Container {
         }
 
         Ok(Self { rootfiles })
+    }
+}
+
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+fn collect_rootfiles(elem: &Element, out: &mut Vec<Rootfile>) {
+    for child in &elem.children {
+        if let XMLNode::Element(child_elem) = child {
+            if local_name(&child_elem.name) == "rootfile" {
+                let full_path = child_elem
+                    .attributes
+                    .get("full-path")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(full_path) = full_path {
+                    let media_type = child_elem
+                        .attributes
+                        .get("media-type")
+                        .cloned()
+                        .unwrap_or_else(|| "application/oebps-package+xml".to_string());
+                    out.push(Rootfile {
+                        full_path,
+                        media_type,
+                    });
+                    continue;
+                }
+            }
+            collect_rootfiles(child_elem, out);
+        }
     }
 }
 
@@ -128,5 +127,25 @@ mod tests {
 
         let container = Container::parse(&container_path).unwrap();
         assert_eq!(container.rootfiles.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_prefixed_container_with_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let container_path = dir.path().join("container.xml");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(
+            br#"<?xml version="1.0"?>
+<ocf:container version="1.0" xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container">
+  <ocf:rootfiles>
+    <ocf:rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </ocf:rootfiles>
+</ocf:container>"#,
+        );
+        std::fs::write(&container_path, bytes).unwrap();
+
+        let container = Container::parse(&container_path).unwrap();
+        assert_eq!(container.rootfiles.len(), 1);
+        assert_eq!(container.rootfiles[0].full_path, "OEBPS/content.opf");
     }
 }

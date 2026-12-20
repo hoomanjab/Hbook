@@ -1,0 +1,21 @@
+[package]
+name = "hbook-formats"
+version.workspace = true
+edition.workspace = true
+description = "Safe Rust parsers for non-EPUB ebook formats for Hbook"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "hbook_formats"
+
+[dependencies]
+zip = { workspace = true }
+xmltree = { workspace = true }
+thiserror = { workspace = true }
+encoding_rs = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proptest = { workspace = true }

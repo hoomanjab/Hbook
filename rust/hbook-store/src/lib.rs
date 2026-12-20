@@ -12,28 +12,32 @@
 //!
 //! # Example
 //!
-//! ```rust,no_run
-//! use hbook_store::{Store, StoreConfig, ReadingProgress, Mark, MarkType};
+//! ```rust
+//! use hbook_store::{Store, MemoryStore, ReadingProgress, Mark, MarkType};
 //!
-//! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let store = Store::new(StoreConfig::default())?;
+//! fn main() {
+//!     let store = Store::new(MemoryStore::default());
 //!
 //!     // Save reading progress
-//!     store.save_progress("book1", ReadingProgress { chapter: 3, scroll_y: 150 })?;
+//!     store
+//!         .save_progress("book1", ReadingProgress { chapter: 3, scroll_y: 150 })
+//!         .unwrap();
 //!
 //!     // Save a highlight
-//!     store.save_mark("book1", Mark {
-//!         type_: MarkType::Highlight,
-//!         text: "It was the best of times...".to_string(),
-//!         note: None,
-//!         timestamp: chrono::Utc::now(),
-//!     })?;
+//!     store
+//!         .save_mark(
+//!             "book1",
+//!             Mark::new(
+//!                 MarkType::Highlight,
+//!                 "It was the best of times...".to_string(),
+//!                 None,
+//!             ),
+//!         )
+//!         .unwrap();
 //!
 //!     // Load progress
 //!     let progress = store.get_progress("book1");
 //!     println!("Chapter: {}, Scroll: {}", progress.chapter, progress.scroll_y);
-//!
-//!     Ok(())
 //! }
 //! ```
 
