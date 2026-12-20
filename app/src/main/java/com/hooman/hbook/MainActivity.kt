@@ -155,7 +155,22 @@ class MainActivity : AppCompatActivity() {
         }
         ViewCompat.requestApplyInsets(h)
         onBackPressedDispatcher.addCallback(this, backCallback)
+
+        // Restore reader position after process death / rotation.
+        savedInstanceState?.let { state ->
+            chapterIndex = state.getInt("readerChapterIndex", 0)
+            lastScrollY = state.getInt("readerScrollY", 0)
+            bookKey = state.getString("readerBookKey", "")
+        }
+
         buildHome()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("readerChapterIndex", chapterIndex)
+        outState.putInt("readerScrollY", lastScrollY)
+        outState.putString("readerBookKey", bookKey)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

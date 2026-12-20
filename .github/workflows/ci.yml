@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, rust-migration]
+    branches: [main, rust-migration, "release/**"]
   pull_request:
-    branches: [main, rust-migration]
+    branches: ['**']
 
 env:
   RUST_VERSION: "stable"

@@ -437,7 +437,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hbook-epub"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "encoding_rs",
  "env_logger",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "hbook-formats"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "encoding_rs",
  "log",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "hbook-jni"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "android_logger",
  "env_logger",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "hbook-quote"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "proptest",
  "serde",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "hbook-store"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "dirs",

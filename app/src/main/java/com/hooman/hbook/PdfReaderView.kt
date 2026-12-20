@@ -22,7 +22,6 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -101,7 +100,8 @@ class PdfReaderView(
         Thread(r, "hbook-pdf").apply { isDaemon = true }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var closed = false
     private val pending: MutableSet<Int> =
         Collections.newSetFromMap(ConcurrentHashMap<Int, Boolean>())
     private val cache: LruCache<Int, Bitmap>
@@ -112,6 +112,9 @@ class PdfReaderView(
     private var lastPageWidth = 0
     private var lastReportedPage = -1
     private var lastReportedOffset = -1
+
+    private const val MAX_PAGE_WIDTH = 1440
+    private const val MAX_PAGE_HEIGHT = 2400
 
     private fun dp(value: Number): Int = context.dp(value)
 
@@ -273,7 +276,7 @@ class PdfReaderView(
     }
 
     private fun scheduleRender(index: Int) {
-        if (closed.get() || cache.get(index) != null) return
+        if (closed || cache.get(index) != null) return
         if (!pending.add(index)) return
         try {
             executor.execute { renderPage(index) }
@@ -283,12 +286,17 @@ class PdfReaderView(
     }
 
     private fun renderPage(index: Int) {
-        if (closed.get()) {
+        if (closed) {
             pending.remove(index)
             return
         }
-        val widthPx = lastPageWidth.coerceIn(360, 1440)
-        val heightPx = max(1, (widthPx * ratios[index]).roundToInt())
+        val ratio = ratios.getOrElse(index) { 1.414f }.coerceAtLeast(0.1f)
+        var widthPx = lastPageWidth.coerceIn(360, MAX_PAGE_WIDTH)
+        var heightPx = max(1, (widthPx * ratio).roundToInt())
+        if (heightPx > MAX_PAGE_HEIGHT) {
+            heightPx = MAX_PAGE_HEIGHT
+            widthPx = max(1, (heightPx / ratio).roundToInt())
+        }
         val bitmap = try {
             Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         } catch (t: Throwable) {
@@ -309,14 +317,14 @@ class PdfReaderView(
             Log.w(PDF_TAG, "PDF page $index render failed", t)
             false
         }
-        if (!rendered || closed.get()) {
+        if (!rendered || closed) {
             bitmap.recycle()
             pending.remove(index)
             return
         }
         mainHandler.post {
             pending.remove(index)
-            if (closed.get()) {
+            if (closed) {
                 bitmap.recycle()
                 return@post
             }
@@ -331,10 +339,10 @@ class PdfReaderView(
     }
 
     private fun scrollToPageInternal(page: Int, offset: Int, attempt: Int) {
-        if (closed.get() || pageViews.isEmpty()) return
+        if (closed || pageViews.isEmpty()) return
         val targetPage = page.coerceIn(0, pageCount - 1)
         post {
-            if (closed.get()) return@post
+            if (closed) return@post
             if (pageTops.isEmpty() || lastPageWidth <= 0) {
                 if (attempt < 50) {
                     postDelayed({ scrollToPageInternal(targetPage, offset, attempt + 1) }, 16L)
@@ -368,9 +376,13 @@ class PdfReaderView(
 
     /** Release native PDF resources. Safe to call multiple times. */
     fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        if (closed) return
+        closed = true
         pending.clear()
         mainHandler.removeCallbacksAndMessages(null)
+        // Queue cleanup behind any in-flight render on the same single thread
+        // so the renderer is never closed while it is being used, without
+        // blocking the UI thread when leaving the reader.
         val cleanup = Runnable {
             runCatching { renderer.close() }
             runCatching { pfd.close() }
@@ -381,6 +393,5 @@ class PdfReaderView(
             cleanup.run()
         }
         executor.shutdown()
-        runCatching { executor.awaitTermination(1, TimeUnit.MILLISECONDS) }
     }
 }
