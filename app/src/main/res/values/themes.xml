@@ -1,11 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Hbook" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Theme.Hbook.Base" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="android:windowBackground">@color/hbook_bg</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowActionModeOverlay">true</item>
         <item name="colorPrimary">@color/hbook_accent</item>
@@ -14,4 +13,5 @@
         <item name="colorOnSurface">@color/hbook_fg</item>
         <item name="android:colorBackground">@color/hbook_bg</item>
     </style>
+    <style name="Theme.Hbook" parent="Theme.Hbook.Base" />
 </resources>
