@@ -847,7 +847,7 @@ class MainActivity : AppCompatActivity() {
 
         val layer = FrameLayout(this).apply { setBackgroundColor(t.bg) }
         val wv = ReaderWebView(this).apply {
-            host = readerHost
+            this.host = readerHost
             setBackgroundColor(t.bg)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = false
@@ -860,7 +860,7 @@ class MainActivity : AppCompatActivity() {
             settings.safeBrowsingEnabled = true
             settings.builtInZoomControls = false
             settings.displayZoomControls = false
-            settings.supportZoom = false
+            settings.setSupportZoom(false)
             settings.setSupportMultipleWindows(false)
             settings.javaScriptCanOpenWindowsAutomatically = false
             webChromeClient = WebChromeClient()
