@@ -22,6 +22,7 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -89,6 +90,7 @@ class PdfReaderView(
     ratiosHint: FloatArray = FloatArray(0),
     private val onProgress: (page: Int, offset: Int) -> Unit = { _, _ -> },
     private val onTap: () -> Unit = {},
+    private val onTurnPage: (forward: Boolean) -> Unit = {},
 ) : ScrollView(context) {
 
     private val pfd: ParcelFileDescriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -112,8 +114,15 @@ class PdfReaderView(
     private var downY = 0f
     private var downTime = 0L
     private var lastPageWidth = 0
+    private var layoutWidth = 0
+    private var layoutHeight = 0
+    private var layoutPaged = false
+    private var pagedMoved = false
+    private var pagedClaimed = false
+    private var pagedForward = false
     private var lastReportedPage = -1
     private var lastReportedOffset = -1
+    private var readerMode = ReaderMode.SCROLL
 
     private fun dp(value: Number): Int = context.dp(value)
 
@@ -189,27 +198,61 @@ class PdfReaderView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        updatePageHeights(w)
+        updatePageHeights(w, h)
     }
 
-    private fun updatePageHeights(viewWidth: Int) {
+    /** Switch between vertical scrolling and one-page-at-a-time paged reading. */
+    fun setReaderMode(mode: ReaderMode) {
+        if (readerMode == mode) return
+        readerMode = mode
+        layoutWidth = 0
+        layoutHeight = 0
+        if (width > 0 && height > 0) {
+            updatePageHeights(width, height)
+            scrollToPage(lastReportedPage.coerceAtLeast(0), 0)
+        }
+    }
+
+    private fun updatePageHeights(viewWidth: Int, viewHeight: Int) {
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        val paged = readerMode.paged
+        if (viewWidth == layoutWidth && viewHeight == layoutHeight && paged == layoutPaged) return
+        layoutWidth = viewWidth
+        layoutHeight = viewHeight
+        layoutPaged = paged
+        val horizontalPadding = if (paged) 0 else dp(14)
+        val topPadding = if (paged) 0 else dp(16)
+        val bottomPadding = if (paged) 0 else dp(24)
+        if (inner.paddingLeft != horizontalPadding || inner.paddingRight != horizontalPadding ||
+            inner.paddingTop != topPadding || inner.paddingBottom != bottomPadding
+        ) {
+            inner.setPadding(horizontalPadding, topPadding, horizontalPadding, bottomPadding)
+        }
         val pageWidth = viewWidth - paddingLeft - paddingRight - inner.paddingLeft - inner.paddingRight
-        if (pageWidth <= 0 || pageWidth == lastPageWidth) return
+        val pageHeight = viewHeight - paddingTop - paddingBottom - inner.paddingTop - inner.paddingBottom
+        if (pageWidth <= 0 || pageHeight <= 0) return
         lastPageWidth = pageWidth
+        val gap = if (paged) 0 else dp(12)
         var y = inner.paddingTop
         for (i in pageViews.indices) {
-            val height = max(1, (pageWidth * ratios[i]).roundToInt())
+            val height = if (paged) {
+                pageHeight
+            } else {
+                max(1, (pageWidth * ratios[i]).roundToInt())
+            }
             val image = pageViews[i]
             val params = image.layoutParams as? LinearLayout.LayoutParams
             if (params != null) {
-                if (params.height != height) {
+                val margin = if (i < pageViews.lastIndex) gap else 0
+                if (params.height != height || params.bottomMargin != margin) {
                     params.height = height
+                    params.bottomMargin = margin
                     image.layoutParams = params
                 }
             }
             pageTops[i] = y
             y += height
-            if (i < pageViews.lastIndex) y += dp(12)
+            if (i < pageViews.lastIndex) y += gap
         }
         post { renderVisible() }
     }
@@ -348,7 +391,8 @@ class PdfReaderView(
                 }
                 return@post
             }
-            val y = (pageTops[targetPage] + offset.coerceAtLeast(0)).coerceAtLeast(0)
+            val y = (pageTops[targetPage] + if (readerMode.paged) 0 else offset.coerceAtLeast(0))
+                .coerceAtLeast(0)
             scrollTo(0, y)
             renderVisible()
             reportProgress()
@@ -356,6 +400,7 @@ class PdfReaderView(
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (readerMode.paged) return dispatchPagedTouch(ev)
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = ev.x
@@ -373,6 +418,55 @@ class PdfReaderView(
         return super.dispatchTouchEvent(ev)
     }
 
+    private fun dispatchPagedTouch(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.x
+                downY = ev.y
+                downTime = ev.eventTime
+                pagedMoved = false
+                pagedClaimed = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (pagedClaimed) return true
+                val dx = ev.x - downX
+                val dy = ev.y - downY
+                if (dx * dx + dy * dy > touchSlop * touchSlop) pagedMoved = true
+                val longPress = ev.eventTime - downTime >= ViewConfiguration.getLongPressTimeout()
+                if (!longPress && abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.25f) {
+                    pagedClaimed = true
+                    pagedForward = if (readerMode.rtl) dx > 0f else dx < 0f
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                val elapsed = ev.eventTime - downTime
+                val longPress = elapsed >= ViewConfiguration.getLongPressTimeout()
+                if (pagedClaimed) {
+                    if (!longPress) onTurnPage(pagedForward)
+                    pagedClaimed = false
+                    return true
+                }
+                if (!pagedMoved && !longPress && elapsed <= 300L) {
+                    val width = width.coerceAtLeast(1)
+                    val fraction = ev.x / width
+                    when {
+                        fraction <= 0.25f -> onTurnPage(readerMode.rtl)
+                        fraction >= 0.75f -> onTurnPage(!readerMode.rtl)
+                        else -> onTap()
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                pagedClaimed = false
+                return true
+            }
+        }
+        // Consume all paged-mode touches so the ScrollView never scrolls a page
+        // halfway; page changes are driven only by gestures and the bottom bar.
+        return true
+    }
+
     /** Release native PDF resources. Safe to call multiple times. */
     fun close() {
         if (closed) return
@@ -383,8 +477,11 @@ class PdfReaderView(
         // so the renderer is never closed while it is being used, without
         // blocking the UI thread when leaving the reader.
         val cleanup = Runnable {
-            runCatching { renderer.close() }
-            runCatching { pfd.close() }
+            try {
+                runCatching { renderer.close() }
+            } finally {
+                runCatching { pfd.close() }
+            }
         }
         try {
             executor.execute(cleanup)
