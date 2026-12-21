@@ -32,15 +32,18 @@ class RustStore(context: Context) {
     fun scroll(key: String): Int = readProgress(key)?.second ?: legacy.scroll(key)
 
     fun saveMark(book: String, type: String, text: String, note: String = "") {
+        val safeType = cleanTsv(type)
+        val safeText = cleanTsv(text)
+        val safeNote = cleanTsv(note)
         if (RustCore.ensure(appContext)) {
             try {
                 val timestamp = System.currentTimeMillis()
-                if (HbookJni.nativeSaveMark(book, type, text, note, timestamp)) return
+                if (HbookJni.nativeSaveMark(book, safeType, safeText, safeNote, timestamp)) return
             } catch (t: Throwable) {
                 Log.w(TAG, "nativeSaveMark failed; using Kotlin store", t)
             }
         }
-        legacy.saveMark(book, type, text, note)
+        legacy.saveMark(book, safeType, safeText, safeNote)
     }
 
     fun marks(book: String): List<String> {
@@ -88,6 +91,9 @@ class RustStore(context: Context) {
         "quote" -> "Quote"
         else -> "Note"
     }
+
+    private fun cleanTsv(value: String): String =
+        value.replace(Regex("[\\t\\r\\n]+"), " ").trim()
 
     private companion object {
         const val TAG = "HbookRustStore"

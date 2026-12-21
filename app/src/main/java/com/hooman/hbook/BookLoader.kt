@@ -4,9 +4,58 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.Locale
 import java.util.zip.ZipFile
+
+/** Bounded resource limits shared by the Kotlin loader and EPUB fallback. */
+internal object BookLimits {
+    const val MAX_ARCHIVE_BYTES: Long = 1024L * 1024L * 1024L
+    const val MAX_ZIP_ENTRIES: Int = 10_000
+    const val MAX_ZIP_ENTRY_BYTES: Long = 128L * 1024L * 1024L
+    const val MAX_ZIP_TOTAL_BYTES: Long = 512L * 1024L * 1024L
+    const val MAX_CHAPTER_BYTES: Long = 32L * 1024L * 1024L
+    const val MAX_TOTAL_CHAPTER_BYTES: Long = 128L * 1024L * 1024L
+    const val MAX_CHAPTERS: Int = 10_000
+    const val MAX_XML_BYTES: Long = 8L * 1024L * 1024L
+}
+
+internal fun copyStreamLimited(
+    input: InputStream,
+    output: OutputStream,
+    limit: Long,
+    message: String,
+): Long {
+    val buffer = ByteArray(64 * 1024)
+    var total = 0L
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > limit) throw IllegalArgumentException(message)
+        output.write(buffer, 0, read)
+    }
+    return total
+}
+
+internal fun readBytesLimited(file: File, limit: Long): ByteArray? {
+    if (!file.isFile || limit <= 0L) return null
+    if (file.length() > limit) return null
+    val out = ByteArrayOutputStream()
+    file.inputStream().use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            if (out.size().toLong() + read > limit) return null
+            out.write(buffer, 0, read)
+        }
+    }
+    return out.toByteArray()
+}
 
 sealed class LoadedBook {
     data class Reflowable(val book: EpubBook, val format: String) : LoadedBook()
@@ -70,7 +119,14 @@ object BookLoader {
         val archive = File(root, copyName)
         context.contentResolver.openInputStream(uri).use { input ->
             requireNotNull(input) { "Cannot read selected file" }
-            archive.outputStream().use(input::copyTo)
+            archive.outputStream().use { output ->
+                copyStreamLimited(
+                    input,
+                    output,
+                    BookLimits.MAX_ARCHIVE_BYTES,
+                    "Selected file is too large"
+                )
+            }
         }
 
         val ext = when {
@@ -164,9 +220,15 @@ object BookLoader {
         if (!file.isFile) return "cbz"
         return runCatching {
             ZipFile(file).use { zip ->
+                if (zip.size() > BookLimits.MAX_ZIP_ENTRIES) return@use "cbz"
                 var looksEpub = false
                 var hasFb2 = false
-                zip.entries().asSequence().forEach { entry ->
+                var seen = 0
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    seen += 1
+                    if (seen > BookLimits.MAX_ZIP_ENTRIES) break
                     if (!entry.isDirectory) {
                         val entryName = entry.name
                         if (entryName == "mimetype" || entryName.endsWith(".opf", ignoreCase = true)) {

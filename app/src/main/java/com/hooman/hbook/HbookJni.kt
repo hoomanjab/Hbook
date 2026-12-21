@@ -134,7 +134,11 @@ class HbookJni {
             return try {
                 val key = "${bookKey}.marks"
                 val existing = sPrefs.getString(key, "").orEmpty()
-                val line = listOf(markType, text, note).joinToString("\t")
+                val line = listOf(
+                    cleanTsvField(markType),
+                    cleanTsvField(text),
+                    cleanTsvField(note),
+                ).joinToString("\t")
                 sPrefs.edit().putString(key, (existing + "\n" + line).trim()).apply()
                 true
             } catch (e: Exception) {
@@ -173,6 +177,9 @@ class HbookJni {
                 false
             }
         }
+
+        private fun cleanTsvField(value: String): String =
+            value.replace(Regex("[\\t\\r\\n]+"), " ").trim()
 
         @JvmStatic
         external fun nativeInitStore()
