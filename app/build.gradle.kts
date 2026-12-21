@@ -11,8 +11,8 @@ android {
         applicationId = "com.hooman.hbook"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.1.0"
+        versionCode = 5
+        versionName = "1.1.2"
 
         // JNI library configuration
         ndk {

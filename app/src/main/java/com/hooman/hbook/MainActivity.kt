@@ -7,11 +7,16 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.InputType
 import android.text.TextUtils
+import android.util.Base64
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -24,6 +29,8 @@ import android.view.animation.PathInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
@@ -40,9 +47,11 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.doOnLayout
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.Locale
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
@@ -51,13 +60,18 @@ class MainActivity : AppCompatActivity() {
     private data class MarkEntry(val type: String, val text: String, val note: String)
 
     private val store by lazy { RustStore(this) }
+    private val settings by lazy { ReaderSettings(this) }
     private var book: EpubBook? = null
     private var pdfBook: PdfBook? = null
     private var bookKey = ""
     private var chapterIndex = 0
+    private var readerMode = ReaderMode.SCROLL
     private var themeIndex = ThemeTokens.defaultThemeIndex
     private var fontSize = ThemeTokens.readerFontSize
     private var lineHeight = ThemeTokens.readerLineHeight
+    private var justified = false
+    private var customFontPath: String? = null
+    private var customFontName: String? = null
     private var screen = Screen.HOME
     private var loadingBook = false
 
@@ -78,7 +92,7 @@ class MainActivity : AppCompatActivity() {
     private var insetRight = 0
     private var insetBottom = 0
 
-    private var web: WebView? = null
+    private var web: ReaderWebView? = null
     private var pdfView: PdfReaderView? = null
     private var topBar: View? = null
     private var bottomBar: View? = null
@@ -87,12 +101,21 @@ class MainActivity : AppCompatActivity() {
     private var chapterSubtitle: TextView? = null
     private var chromeVisible = true
     private var lastScrollY = 0
-    private var pendingScrollY = 0
-    private var suppressScroll = false
+    private var lastAnchor = 0
+    private var pageIndex = 0
+    private var pageCount = 0
+    private var loadGeneration = 0
     private val progressSaver = Runnable { persistProgress() }
 
+    private var fontCachePath: String? = null
+    private var fontCacheCss: String? = null
+
     private var liveSelection = ""
-    private var lastPromptedSelection = ""
+    private var liveSelectionStart = -1
+    private var liveSelectionEnd = -1
+    private var selectionRect = Rect()
+    private var selectionRectValid = false
+    private var suppressTapUntil = 0L
 
     private var noticeView: View? = null
     private var noticeRunnable: Runnable? = null
@@ -157,9 +180,18 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, backCallback)
 
         // Restore reader position after process death / rotation.
+        readerMode = settings.mode()
+        justified = settings.justified()
+        customFontPath = managedFontFile(settings.customFontPath())?.absolutePath
+        customFontName = if (customFontPath != null) settings.customFontName() else null
+        if (customFontPath == null && settings.customFontPath() != null) {
+            settings.saveCustomFont(null, null)
+        }
+        cleanupFontFiles(customFontPath)
         savedInstanceState?.let { state ->
             chapterIndex = state.getInt("readerChapterIndex", 0)
             lastScrollY = state.getInt("readerScrollY", 0)
+            lastAnchor = state.getInt("readerAnchor", 0)
             bookKey = state.getString("readerBookKey", "")
         }
 
@@ -170,6 +202,7 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putInt("readerChapterIndex", chapterIndex)
         outState.putInt("readerScrollY", lastScrollY)
+        outState.putInt("readerAnchor", lastAnchor)
         outState.putString("readerBookKey", bookKey)
     }
 
@@ -178,7 +211,7 @@ class MainActivity : AppCompatActivity() {
         removeOverlayImmediate()
         clearNotice()
         if (screen == Screen.READER && (book != null || pdfBook != null)) {
-            buildReader(lastScrollY)
+            if (book != null) buildReader(lastAnchor) else buildReader(lastScrollY)
         } else {
             buildHome()
         }
@@ -208,6 +241,7 @@ class MainActivity : AppCompatActivity() {
         if (old != null) {
             old.removeCallbacks(progressSaver)
             old.removeJavascriptInterface("Hbook")
+            runCatching { old.finishSelectionActionMode() }
             (old.parent as? ViewGroup)?.removeView(old)
             old.stopLoading()
             old.destroy()
@@ -251,8 +285,9 @@ class MainActivity : AppCompatActivity() {
         nextBarItem = null
         chapterSubtitle = null
         chromeVisible = true
-        liveSelection = ""
-        lastPromptedSelection = ""
+        clearSelectionState()
+        pageIndex = 0
+        pageCount = 0
         val t = appliedTheme()
         applyWindowSurface(t.bg, t.dark)
         val host = content ?: return
@@ -505,6 +540,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 val loaded = book ?: return@bindHbookClick
                 chapterIndex = store.chapter(bookKey).coerceIn(0, loaded.chapters.lastIndex)
+                lastAnchor = store.scroll(bookKey).coerceAtLeast(0)
                 buildReader()
             }
         }
@@ -593,11 +629,107 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun pickFont() {
+        startActivityForResult(
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf(
+                        "font/ttf",
+                        "font/otf",
+                        "font/woff",
+                        "font/woff2",
+                        "application/font-sfnt",
+                        "application/x-font-ttf",
+                        "application/x-font-opentype",
+                        "application/octet-stream"
+                    )
+                )
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+            REQUEST_PICK_FONT
+        )
+    }
+
+    private fun importFontFromUri(uri: Uri) {
+        val appContext = applicationContext
+        Thread({
+            var target: File? = null
+            try {
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buffer = ByteArray(64 * 1024)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > MAX_CUSTOM_FONT_BYTES) {
+                            throw IllegalArgumentException("Font is larger than 2 MB")
+                        }
+                        out.write(buffer, 0, read)
+                    }
+                    out.toByteArray()
+                } ?: throw IllegalArgumentException("Cannot read the selected font")
+                val mime = detectFontMime(bytes)
+                    ?: throw IllegalArgumentException("Choose a TTF, OTF, WOFF, or WOFF2 font")
+                val dir = File(appContext.filesDir, "fonts")
+                if (!dir.isDirectory && !dir.mkdirs()) {
+                    throw IllegalStateException("Cannot store the font")
+                }
+                val name = BookLoader.displayName(appContext, uri)
+                    .replace(Regex("[\\t\\r\\n]+"), " ")
+                    .trim()
+                    .take(60)
+                    .ifBlank { "Custom font" }
+                val file = File(
+                    dir,
+                    "reader-${System.currentTimeMillis()}.${fontExtensionFor(mime)}"
+                )
+                target = file
+                file.outputStream().use { out -> out.write(bytes) }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    invalidateFontCache()
+                    if (overlay != null && screen == Screen.READER) {
+                        appearanceFontPath = file.absolutePath
+                        appearanceFontName = name
+                        showAppearanceSheet(animate = false)
+                    } else {
+                        customFontPath = file.absolutePath
+                        customFontName = name
+                        settings.saveCustomFont(customFontPath, customFontName)
+                        cleanupFontFiles(customFontPath)
+                        if (screen == Screen.READER && book != null) {
+                            captureEpubAnchor { anchor -> buildReader(anchor) }
+                        }
+                    }
+                    showNotice("Font imported", R.drawable.ic_check)
+                }
+            } catch (t: Throwable) {
+                Log.w("Hbook", "Could not import font", t)
+                target?.delete()
+                val detail = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) showNotice(detail)
+                }
+            }
+        }, "hbook-font-import").start()
+    }
+
     @Deprecated("Uses the platform document picker result")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQUEST_PICK || resultCode != android.app.Activity.RESULT_OK) return
-        val uri = data?.data ?: return
+        if (resultCode != android.app.Activity.RESULT_OK) return
+        when (requestCode) {
+            REQUEST_PICK -> handleBookPick(data?.data ?: return)
+            REQUEST_PICK_FONT -> data?.data?.let { importFontFromUri(it) }
+        }
+    }
+
+    private fun handleBookPick(uri: Uri) {
         try {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } catch (_: Exception) {
@@ -618,6 +750,7 @@ class MainActivity : AppCompatActivity() {
                             book = loaded.book
                             bookKey = "${loaded.book.title}:${loaded.book.author}"
                             chapterIndex = store.chapter(bookKey).coerceIn(0, loaded.book.chapters.lastIndex)
+                            lastAnchor = store.scroll(bookKey).coerceAtLeast(0)
                             buildReader()
                         }
                         is LoadedBook.Pdf -> {
@@ -647,18 +780,64 @@ class MainActivity : AppCompatActivity() {
     // Reader
     // ---------------------------------------------------------------------
 
-    private fun buildReader(scrollOverride: Int? = null) {
+    private val readerHost = object : ReaderWebView.Host {
+        override fun readerMode(): ReaderMode = this@MainActivity.readerMode
+
+        override fun isReaderActive(): Boolean =
+            screen == Screen.READER && overlay == null && book != null
+
+        override fun hasSelection(): Boolean = liveSelection.isNotBlank()
+
+        override fun selectionContainsPoint(x: Float, y: Float): Boolean =
+            selectionRectValid && selectionRect.contains(x.toInt(), y.toInt())
+
+        override fun clearSelectionFromOutsideTap() {
+            suppressTapUntil = SystemClock.uptimeMillis() + 400L
+            clearWebSelection()
+        }
+
+        override fun suppressNextTap() {
+            suppressTapUntil = SystemClock.uptimeMillis() + 400L
+        }
+
+        override fun toggleChrome() {
+            this@MainActivity.toggleChrome()
+        }
+
+        override fun turnPage(forward: Boolean) {
+            this@MainActivity.turnPage(forward)
+        }
+
+        override fun onSelectionAction(action: SelectionAction) {
+            handleSelectionAction(action)
+        }
+
+        override fun selectionContentRect(outRect: Rect): Boolean {
+            if (!selectionRectValid || selectionRect.isEmpty) return false
+            val wv = web ?: return false
+            val left = selectionRect.left.coerceIn(0, wv.width.coerceAtLeast(0))
+            val top = selectionRect.top.coerceIn(0, wv.height.coerceAtLeast(0))
+            val right = selectionRect.right.coerceIn(left, wv.width.coerceAtLeast(0))
+            val bottom = selectionRect.bottom.coerceIn(top, wv.height.coerceAtLeast(0))
+            if (right <= left || bottom <= top) return false
+            outRect.set(left, top, right, bottom)
+            return true
+        }
+    }
+
+    private fun buildReader(anchorOverride: Int? = null) {
         val pdf = pdfBook
         if (pdf != null && book == null) {
-            buildPdfReader(pdf, scrollOverride)
+            buildPdfReader(pdf, anchorOverride)
             return
         }
         val b = book ?: return
         removeOverlayImmediate()
         clearNotice()
         screen = Screen.READER
-        liveSelection = ""
-        lastPromptedSelection = ""
+        clearSelectionState()
+        pageIndex = 0
+        pageCount = 0
         val t = appliedTheme()
         applyWindowSurface(t.bg, t.dark)
         val host = content ?: return
@@ -667,34 +846,32 @@ class MainActivity : AppCompatActivity() {
         destroyPdf()
 
         val layer = FrameLayout(this).apply { setBackgroundColor(t.bg) }
-        val wv = WebView(this).apply {
+        val wv = ReaderWebView(this).apply {
+            this.host = readerHost
             setBackgroundColor(t.bg)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = false
             settings.allowFileAccess = true
-            settings.allowContentAccess = true
+            settings.allowContentAccess = false
+            settings.allowFileAccessFromFileURLs = false
+            settings.allowUniversalAccessFromFileURLs = false
+            settings.blockNetworkLoads = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.safeBrowsingEnabled = true
             settings.builtInZoomControls = false
             settings.displayZoomControls = false
+            settings.setSupportZoom(false)
+            settings.setSupportMultipleWindows(false)
+            settings.javaScriptCanOpenWindowsAutomatically = false
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    val w = view ?: return
-                    w.postDelayed({
-                        if (web === w && suppressScroll) {
-                            val target = pendingScrollY
-                            pendingScrollY = 0
-                            if (target > 0) w.scrollTo(0, target) else w.scrollTo(0, 0)
-                            lastScrollY = target
-                            suppressScroll = false
-                        }
-                    }, 120L)
-                }
-            }
-            setOnScrollChangeListener { _, _, y, _, _ ->
-                if (!suppressScroll && web === this) {
-                    lastScrollY = y
-                    if (bookKey.isNotEmpty()) scheduleProgressSave()
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    val url = request?.url?.toString().orEmpty()
+                    return !(url.startsWith("file://", ignoreCase = true) ||
+                        url.startsWith("about:", ignoreCase = true))
                 }
             }
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -732,7 +909,8 @@ class MainActivity : AppCompatActivity() {
         bottom.translationY = 0f
         bottom.alpha = 1f
 
-        val restored = (scrollOverride ?: store.scroll(bookKey)).coerceAtLeast(0)
+        val restored = (anchorOverride ?: store.scroll(bookKey)).coerceAtLeast(0)
+        lastAnchor = restored
         loadChapter(restored)
     }
 
@@ -740,8 +918,9 @@ class MainActivity : AppCompatActivity() {
         removeOverlayImmediate()
         clearNotice()
         screen = Screen.READER
-        liveSelection = ""
-        lastPromptedSelection = ""
+        clearSelectionState()
+        pageIndex = 0
+        pageCount = 0
         val t = appliedTheme()
         applyWindowSurface(t.bg, t.dark)
         val host = content ?: return
@@ -769,7 +948,8 @@ class MainActivity : AppCompatActivity() {
                 },
                 onTap = {
                     if (overlay == null && screen == Screen.READER) toggleChrome()
-                }
+                },
+                onTurnPage = { forward -> turnPage(forward) }
             )
         } catch (e: Exception) {
             Log.w("Hbook", "Could not render PDF", e)
@@ -782,6 +962,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         pv.applyTheme(t)
+        pv.setReaderMode(readerMode)
         pdfView = pv
         layer.addView(
             pv,
@@ -789,7 +970,11 @@ class MainActivity : AppCompatActivity() {
         )
 
         chapterIndex = chapterIndex.coerceIn(0, pdf.pageCount - 1)
-        val restored = (scrollOverride ?: store.scroll(bookKey)).coerceAtLeast(0)
+        val restored = if (readerMode.paged) {
+            0
+        } else {
+            (scrollOverride ?: store.scroll(bookKey)).coerceAtLeast(0)
+        }
         lastScrollY = restored
 
         val top = buildReaderTopBar(pdf.title, t)
@@ -832,7 +1017,12 @@ class MainActivity : AppCompatActivity() {
             val b = book
             val c = b?.chapters?.getOrNull(chapterIndex)
             if (b != null && c != null) {
-                "Chapter ${chapterIndex + 1} of ${b.chapters.size} \u00B7 ${c.title}"
+                if (readerMode.paged && pageCount > 0) {
+                    "Chapter ${chapterIndex + 1} of ${b.chapters.size} \u00B7 Page " +
+                        "${pageIndex + 1} of $pageCount \u00B7 ${c.title}"
+                } else {
+                    "Chapter ${chapterIndex + 1} of ${b.chapters.size} \u00B7 ${c.title}"
+                }
             } else {
                 ""
             }
@@ -857,7 +1047,8 @@ class MainActivity : AppCompatActivity() {
         web?.removeCallbacks(progressSaver)
         pdfView?.removeCallbacks(progressSaver)
         if (screen == Screen.READER && (book != null || pdfBook != null) && bookKey.isNotEmpty()) {
-            store.saveProgress(bookKey, chapterIndex, lastScrollY)
+            val value = if (book != null) lastAnchor else lastScrollY
+            store.saveProgress(bookKey, chapterIndex, value)
         }
     }
 
@@ -934,7 +1125,9 @@ class MainActivity : AppCompatActivity() {
         }
         val isPdf = pdfBook != null && book == null
         val count = (if (isPdf) pdfBook?.pageCount else book?.chapters?.size) ?: 1
-        val prev = buildBarItem(t, "Prev", R.drawable.ic_back, chapterIndex > 0) { moveChapter(-1) }
+        val prev = buildBarItem(t, "Prev", R.drawable.ic_back, chapterIndex > 0) {
+            moveChapter(-1, openAtEnd = readerMode.paged)
+        }
         val next = buildBarItem(t, "Next", R.drawable.ic_next, chapterIndex < count - 1) { moveChapter(1) }
         prevBarItem = prev
         nextBarItem = next
@@ -1033,7 +1226,7 @@ class MainActivity : AppCompatActivity() {
         item.alpha = if (enabled) 1f else 0.35f
     }
 
-    private fun moveChapter(delta: Int) {
+    private fun moveChapter(delta: Int, openAtEnd: Boolean = false) {
         val pdf = pdfBook
         if (pdf != null && book == null) {
             val next = (chapterIndex + delta).coerceIn(0, pdf.pageCount - 1)
@@ -1051,28 +1244,71 @@ class MainActivity : AppCompatActivity() {
         val next = (chapterIndex + delta).coerceIn(0, b.chapters.lastIndex)
         if (next == chapterIndex) return
         cancelPendingProgressSave()
+        clearWebSelection()
         chapterIndex = next
-        store.saveProgress(bookKey, chapterIndex, 0)
-        lastScrollY = 0
-        loadChapter(0)
+        pageIndex = 0
+        pageCount = 0
+        lastAnchor = 0
+        val target = if (openAtEnd && readerMode.paged) OPEN_AT_END else 0
+        if (target >= 0 && bookKey.isNotEmpty()) {
+            store.saveProgress(bookKey, chapterIndex, target)
+        }
+        loadChapter(target)
     }
 
-    private fun loadChapter(scroll: Int = 0) {
+    private fun turnPage(forward: Boolean) {
+        if (screen != Screen.READER || overlay != null) return
+        if (!readerMode.paged) return
+        if (book == null) {
+            if (pdfBook != null) moveChapter(if (forward) 1 else -1)
+            return
+        }
+        val b = book ?: return
+        if (pageCount <= 0) return
+        val wv = web ?: return
+        if (liveSelection.isNotBlank()) clearWebSelection()
+        if (forward) {
+            if (pageIndex < pageCount - 1) {
+                wv.evaluateJavascript(
+                    "window.HbookPager && HbookPager.goToPage(${pageIndex + 1});", null
+                )
+            } else if (chapterIndex < b.chapters.lastIndex) {
+                moveChapter(1)
+            }
+        } else {
+            if (pageIndex > 0) {
+                wv.evaluateJavascript(
+                    "window.HbookPager && HbookPager.goToPage(${pageIndex - 1});", null
+                )
+            } else if (chapterIndex > 0) {
+                moveChapter(-1, openAtEnd = true)
+            }
+        }
+    }
+
+    private fun loadChapter(anchor: Int = 0) {
         val b = book ?: return
         val wv = web ?: return
         val c = b.chapters.getOrNull(chapterIndex) ?: return
+        if (liveSelection.isNotBlank()) clearWebSelection()
         updateChapterNav()
         val t = appliedTheme()
+        pageIndex = 0
+        pageCount = 0
+        lastAnchor = if (anchor >= 0) anchor else 0
         updateReaderSubtitle()
         wv.setBackgroundColor(t.bg)
-        suppressScroll = true
-        pendingScrollY = scroll.coerceAtLeast(0)
-        lastScrollY = scroll.coerceAtLeast(0)
-        val html = buildChapterHtml(c, t)
+        loadGeneration += 1
+        val html = buildChapterHtml(c, t, anchor, loadGeneration)
         wv.loadDataWithBaseURL(c.baseUrl, html, "text/html", "UTF-8", null)
     }
 
-    private fun buildChapterHtml(c: EpubChapter, t: ThemeTokens.PaperTheme): String {
+    private fun buildChapterHtml(
+        c: EpubChapter,
+        t: ThemeTokens.PaperTheme,
+        startAnchor: Int,
+        generation: Int,
+    ): String {
         val fontScale = resources.configuration.fontScale.takeIf { it > 0f } ?: 1f
         val fontPx = fontSize * fontScale
         val bg = hex(t.bg)
@@ -1085,7 +1321,20 @@ class MainActivity : AppCompatActivity() {
         val fontPxText = String.format(Locale.US, "%.2f", fontPx)
         val lineHeightText = String.format(Locale.US, "%.2f", lineHeight)
         val colorScheme = if (t.dark) "dark" else "light"
-        val css = """
+        val customCss = customFontCss()
+        val hasCustomFont = customCss.isNotEmpty()
+        val fontStack = if (hasCustomFont) {
+            "\"HbookCustom\", ${ThemeTokens.readerFontStack}"
+        } else {
+            ThemeTokens.readerFontStack
+        }
+        val rtlFontStack = if (hasCustomFont) {
+            "\"HbookCustom\", \"Noto Naskh Arabic\", \"Noto Serif\", serif"
+        } else {
+            "\"Noto Naskh Arabic\", \"Noto Serif\", serif"
+        }
+        val bodyAlign = if (justified) "justify" else "start"
+        val baseCss = """
             html { background: $bg; }
             * { box-sizing: border-box; }
             html, body { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
@@ -1097,14 +1346,14 @@ class MainActivity : AppCompatActivity() {
               padding: 80px 24px 104px;
               background: $bg;
               color: $fg;
-              font-family: ${ThemeTokens.readerFontStack};
+              font-family: $fontStack;
               font-size: ${fontPxText}px;
               line-height: $lineHeightText;
-              text-align: start;
+              text-align: $bodyAlign;
               overflow-wrap: break-word;
               word-wrap: break-word;
             }
-            body[dir="rtl"] { font-family: "Noto Naskh Arabic", "Noto Serif", serif; }
+            body[dir="rtl"] { font-family: $rtlFontStack; }
             body > *:first-child { margin-top: 0 !important; }
             h1, h2, h3, h4, h5, h6 {
               font-family: inherit;
@@ -1113,6 +1362,7 @@ class MainActivity : AppCompatActivity() {
               letter-spacing: -0.1px;
               margin: 1.3em 0 0.55em;
               color: $fg;
+              text-align: start;
             }
             h1 { font-size: 1.47em; line-height: 1.22; letter-spacing: -0.2px; }
             h2 { font-size: 1.25em; }
@@ -1134,6 +1384,7 @@ class MainActivity : AppCompatActivity() {
               line-height: 1.5;
               color: $muted;
               margin-top: 0.5em;
+              text-align: start;
             }
             hr { border: 0; height: 1px; background: $border; margin: 2em 0; }
             pre {
@@ -1146,6 +1397,7 @@ class MainActivity : AppCompatActivity() {
               padding: 12px 14px;
               border-radius: 12px;
               overflow-x: auto;
+              text-align: start;
             }
             code { font-family: monospace; font-size: 0.88em; }
             table { width: 100%; border-collapse: collapse; font-size: 0.86em; }
@@ -1155,9 +1407,54 @@ class MainActivity : AppCompatActivity() {
             li { margin-bottom: 0.35em; }
             ::selection { background: $selection; color: $fg; }
         """.trimIndent()
+        val pagedCss = if (readerMode.paged) {
+            val direction = if (readerMode.rtl) "rtl" else "ltr"
+            val rtlFont = if (readerMode.rtl) {
+                "font-family: $rtlFontStack;"
+            } else {
+                ""
+            }
+            """
+            html {
+              width: 100%;
+              height: 100%;
+              overflow: hidden;
+              background: $bg;
+            }
+            body {
+              direction: $direction;
+              $rtlFont
+              width: 100vw;
+              height: 100vh;
+              max-width: none;
+              box-sizing: border-box;
+              margin: 0;
+              padding: 80px 24px 104px;
+              column-width: 100vw;
+              column-gap: 48px;
+              -webkit-column-gap: 48px;
+              column-fill: auto;
+              overflow: visible;
+              transform: translateX(0px);
+              will-change: transform;
+            }
+            """.trimIndent()
+        } else {
+            ""
+        }
+        val css = listOf(customCss, baseCss, pagedCss)
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
         val head = "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
             "<meta name=\"color-scheme\" content=\"$colorScheme\"><style id=\"hbook-style\">$css</style>"
-        val script = "<script id=\"hbook-bridge\">$bridgeJs</script>"
+        val config = "<script id=\"hbook-config\">" +
+            "window.__HBOOK_MODE__=\"${readerMode.id}\";" +
+            "window.__HBOOK_START_ANCHOR__=$startAnchor;" +
+            "window.__HBOOK_GEN__=$generation;" +
+            "</script>"
+        val script = config +
+            "<script id=\"hbook-bridge\">$bridgeJs</script>" +
+            "<script id=\"hbook-pager\">${ReaderPagerJs.source}</script>"
         var html = c.html
         val headClose = html.indexOf("</head>", ignoreCase = true)
         html = if (headClose >= 0) {
@@ -1194,6 +1491,79 @@ class MainActivity : AppCompatActivity() {
 
     private fun hex(color: Int): String = String.format(Locale.US, "#%06X", 0xFFFFFF and color)
 
+    /** Only fonts copied into the app's private `files/fonts` directory are loaded. */
+    private fun managedFontFile(path: String?): File? {
+        if (path.isNullOrBlank()) return null
+        val file = runCatching { File(path).canonicalFile }.getOrNull() ?: return null
+        val root = runCatching { File(filesDir, "fonts").canonicalFile }.getOrNull() ?: return null
+        if (file.parentFile?.path != root.path) return null
+        if (!file.isFile || file.length() <= 0L || file.length() > MAX_CUSTOM_FONT_BYTES) return null
+        return file
+    }
+
+    private fun detectFontMime(bytes: ByteArray): String? {
+        if (bytes.size < 4) return null
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        return when {
+            b0 == 0x77 && b1 == 0x4F && b2 == 0x46 && b3 == 0x46 -> "font/woff"
+            b0 == 0x77 && b1 == 0x4F && b2 == 0x46 && b3 == 0x32 -> "font/woff2"
+            b0 == 0x4F && b1 == 0x54 && b2 == 0x54 && b3 == 0x4F -> "font/otf"
+            b0 == 0x74 && b1 == 0x72 && b2 == 0x75 && b3 == 0x65 -> "font/ttf"
+            b0 == 0x00 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00 -> "font/ttf"
+            else -> null
+        }
+    }
+
+    private fun fontExtensionFor(mime: String): String = when (mime) {
+        "font/woff2" -> "woff2"
+        "font/woff" -> "woff"
+        "font/otf" -> "otf"
+        else -> "ttf"
+    }
+
+    private fun fontFormatFor(mime: String): String = when (mime) {
+        "font/woff2" -> "woff2"
+        "font/woff" -> "woff"
+        "font/otf" -> "opentype"
+        else -> "truetype"
+    }
+
+    private fun invalidateFontCache() {
+        fontCachePath = null
+        fontCacheCss = null
+    }
+
+    /** Build a cached `@font-face` rule for the imported font, or "" for the built-in serif. */
+    private fun customFontCss(): String {
+        val file = managedFontFile(customFontPath) ?: return ""
+        if (fontCachePath == file.path && fontCacheCss != null) return fontCacheCss.orEmpty()
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return ""
+        if (bytes.size > MAX_CUSTOM_FONT_BYTES) return ""
+        val mime = detectFontMime(bytes) ?: return ""
+        val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val format = fontFormatFor(mime)
+        val css = "@font-face{font-family:'HbookCustom';src:url(data:$mime;base64,$encoded) " +
+            "format('$format');font-style:normal;font-weight:normal;font-display:swap;}"
+        fontCachePath = file.path
+        fontCacheCss = css
+        return css
+    }
+
+    private fun cleanupFontFiles(keepPath: String?) {
+        val root = File(filesDir, "fonts")
+        val keep = keepPath?.let { path ->
+            runCatching { File(path).canonicalPath }.getOrNull()
+        }
+        root.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return@forEach
+            if (keep == null || canonical != keep) file.delete()
+        }
+    }
+
     private fun toggleChrome() {
         val top = topBar ?: return
         val bottom = bottomBar ?: return
@@ -1217,11 +1587,28 @@ class MainActivity : AppCompatActivity() {
             .start()
     }
 
-    private inner class Bridge(private val owner: WebView) {
+    private inner class Bridge(private val owner: ReaderWebView) {
         @JavascriptInterface
         fun selected(text: String) {
             runOnUiThread {
                 if (web === owner) onJsSelection(text)
+            }
+        }
+
+        @JavascriptInterface
+        fun selection(
+            text: String,
+            start: Int,
+            end: Int,
+            left: Double,
+            top: Double,
+            right: Double,
+            bottom: Double,
+        ) {
+            runOnUiThread {
+                if (web === owner) {
+                    onJsSelectionRange(text, start, end, left, top, right, bottom)
+                }
             }
         }
 
@@ -1231,40 +1618,195 @@ class MainActivity : AppCompatActivity() {
                 if (web === owner && screen == Screen.READER && overlay == null) toggleChrome()
             }
         }
+
+        @JavascriptInterface
+        fun tapAt(x: Double, width: Double) {
+            runOnUiThread {
+                if (web === owner) onJsTap(x, width)
+            }
+        }
+
+        @JavascriptInterface
+        fun anchor(generation: Int, offset: Int) {
+            runOnUiThread {
+                if (web !== owner || screen != Screen.READER || book == null) return@runOnUiThread
+                if (generation != loadGeneration) return@runOnUiThread
+                lastAnchor = offset.coerceAtLeast(0)
+                if (bookKey.isNotEmpty()) scheduleProgressSave()
+            }
+        }
+
+        @JavascriptInterface
+        fun pager(generation: Int, page: Int, count: Int, anchor: Int) {
+            runOnUiThread {
+                if (web !== owner || screen != Screen.READER || book == null) return@runOnUiThread
+                if (generation != loadGeneration) return@runOnUiThread
+                val safeCount = count.coerceAtLeast(1)
+                pageIndex = page.coerceIn(0, safeCount - 1)
+                pageCount = safeCount
+                lastAnchor = anchor.coerceAtLeast(0)
+                updateReaderSubtitle()
+                if (bookKey.isNotEmpty()) scheduleProgressSave()
+            }
+        }
     }
 
     private fun onJsSelection(raw: String) {
         if (screen != Screen.READER) return
-        val text = raw.replace(Regex("\\s+"), " ").trim()
+        val text = raw.replace(Regex("\\s+"), " ").trim().take(MAX_MARK_TEXT_CHARS)
         if (text.isBlank()) {
-            liveSelection = ""
-            if (overlay == null) lastPromptedSelection = ""
+            clearSelectionState()
             return
         }
         liveSelection = text
-        if (overlay == null && text != lastPromptedSelection) {
-            lastPromptedSelection = text
-            showSelectionSheet(text)
+    }
+
+    private fun onJsSelectionRange(
+        raw: String,
+        start: Int,
+        end: Int,
+        left: Double,
+        top: Double,
+        right: Double,
+        bottom: Double,
+    ) {
+        if (screen != Screen.READER) return
+        val text = raw.replace(Regex("\\s+"), " ").trim().take(MAX_MARK_TEXT_CHARS)
+        if (text.isBlank()) {
+            clearSelectionState()
+            return
         }
+        liveSelection = text
+        liveSelectionStart = start
+        liveSelectionEnd = end
+        val density = resources.displayMetrics.density
+        val l = (left * density).toInt()
+        val t = (top * density).toInt()
+        val r = (right * density).toInt()
+        val b = (bottom * density).toInt()
+        if (r > l && b > t) {
+            selectionRect.set(l, t, r, b)
+            selectionRectValid = true
+        } else {
+            selectionRect.setEmpty()
+            selectionRectValid = false
+        }
+        web?.invalidateSelectionRect()
+    }
+
+    private fun clearSelectionState() {
+        liveSelection = ""
+        liveSelectionStart = -1
+        liveSelectionEnd = -1
+        selectionRect.setEmpty()
+        selectionRectValid = false
     }
 
     private fun clearWebSelection() {
-        liveSelection = ""
-        lastPromptedSelection = ""
+        clearSelectionState()
+        web?.finishSelectionActionMode()
         web?.evaluateJavascript(
             "(function(){try{window.getSelection().removeAllRanges();}catch(e){}})();",
             null
         )
     }
 
+    private fun onJsTap(x: Double, width: Double) {
+        if (screen != Screen.READER || overlay != null || book == null) return
+        if (liveSelection.isNotBlank()) return
+        if (SystemClock.uptimeMillis() <= suppressTapUntil) {
+            suppressTapUntil = 0L
+            return
+        }
+        val mode = readerMode
+        if (!mode.paged) {
+            toggleChrome()
+            return
+        }
+        val frac = if (width > 0.0) x / width else 0.5
+        when {
+            frac <= 0.25 -> turnPage(forward = mode.rtl)
+            frac >= 0.75 -> turnPage(forward = !mode.rtl)
+            else -> toggleChrome()
+        }
+    }
+
+    private fun saveSelectionAnchor(type: String, text: String, start: Int, end: Int) {
+        if (bookKey.isEmpty() || text.isBlank()) return
+        val anchorStart = if (start >= 0) start else lastAnchor
+        val anchorEnd = if (end >= anchorStart) end else anchorStart
+        settings.saveMarkAnchor(
+            bookKey,
+            type,
+            text,
+            SelectionAnchor(chapterIndex, anchorStart, anchorEnd)
+        )
+    }
+
+    private fun handleSelectionAction(action: SelectionAction) {
+        if (screen != Screen.READER || book == null) return
+        val text = liveSelection.trim()
+        if (text.isBlank()) {
+            clearWebSelection()
+            return
+        }
+        val start = liveSelectionStart
+        val end = liveSelectionEnd
+        when (action) {
+            SelectionAction.COPY -> {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Book selection", text))
+                clearWebSelection()
+                showNotice("Copied", R.drawable.ic_check)
+            }
+            SelectionAction.HIGHLIGHT -> {
+                store.saveMark(bookKey, "Highlight", text)
+                saveSelectionAnchor("Highlight", text, start, end)
+                clearWebSelection()
+                showNotice("Highlighted", R.drawable.ic_check)
+            }
+            SelectionAction.NOTE -> {
+                clearWebSelection()
+                showNoteSheet(text, start, end)
+            }
+            SelectionAction.QUOTE -> {
+                clearWebSelection()
+                showQuoteSheet(text, start, end)
+            }
+        }
+    }
+
     private val bridgeJs = """
         (function(){
           function reportSelection(){
+            var info = null;
+            try {
+              if (window.HbookPager && HbookPager.selectionInfo) info = HbookPager.selectionInfo();
+            } catch (e) {}
             var s = window.getSelection();
-            var t = s ? s.toString().replace(/\s+/g, ' ').trim() : '';
-            if (window.Hbook) Hbook.selected(t);
+            var text = info ? info.text : (s ? s.toString().replace(/\s+/g, ' ').trim() : '');
+            if (!window.Hbook) return;
+            if (info && typeof Hbook.selection === 'function') {
+              Hbook.selection(
+                text, info.start, info.end,
+                info.left, info.top, info.right, info.bottom
+              );
+              return;
+            }
+            if (typeof Hbook.selected === 'function') Hbook.selected(text);
           }
-          document.addEventListener('selectionchange', reportSelection);
+          var selectionScheduled = false;
+          function scheduleSelection(){
+            if (selectionScheduled) return;
+            selectionScheduled = true;
+            var run = function(){
+              selectionScheduled = false;
+              reportSelection();
+            };
+            if (window.requestAnimationFrame) window.requestAnimationFrame(run);
+            else setTimeout(run, 16);
+          }
+          document.addEventListener('selectionchange', scheduleSelection, false);
           document.addEventListener('click', function(e){
             var s = window.getSelection();
             if (s && s.toString().trim().length > 0) return;
@@ -1272,12 +1814,24 @@ class MainActivity : AppCompatActivity() {
             while (el && el !== document.body && el !== document.documentElement) {
               var tag = el.tagName ? el.tagName.toUpperCase() : '';
               if (tag === 'A' || tag === 'IMG' || tag === 'BUTTON' || tag === 'INPUT' ||
-                  tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'VIDEO' || tag === 'AUDIO') return;
+                  tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'VIDEO' ||
+                  tag === 'AUDIO' || tag === 'IFRAME' || tag === 'LABEL') return;
               el = el.parentElement;
             }
-            if (window.Hbook && Hbook.tap) Hbook.tap();
+            if (window.Hbook) {
+              var w = window.innerWidth || document.documentElement.clientWidth || 0;
+              if (typeof Hbook.tapAt === 'function') Hbook.tapAt(e.clientX, w);
+              else if (typeof Hbook.tap === 'function') Hbook.tap();
+            }
           }, false);
-          if (document.body && !document.documentElement.hasAttribute('dir') &&
+          var mode = window.__HBOOK_MODE__ || '';
+          if (mode === 'paged_rtl') {
+            document.documentElement.setAttribute('dir', 'rtl');
+            if (document.body) document.body.setAttribute('dir', 'rtl');
+          } else if (mode === 'paged_ltr') {
+            document.documentElement.setAttribute('dir', 'ltr');
+            if (document.body) document.body.setAttribute('dir', 'ltr');
+          } else if (document.body && !document.documentElement.hasAttribute('dir') &&
               !document.body.hasAttribute('dir')) {
             document.body.setAttribute('dir', 'auto');
           }
@@ -1613,6 +2167,11 @@ class MainActivity : AppCompatActivity() {
     private var appearanceThemeIndex = ThemeTokens.defaultThemeIndex
     private var appearanceFontSize = ThemeTokens.readerFontSize
     private var appearanceLineHeight = ThemeTokens.readerLineHeight
+    private var appearanceReaderMode = ReaderMode.SCROLL
+    private var appearanceJustified = false
+    private var appearanceFontPath: String? = null
+    private var appearanceFontName: String? = null
+    private var appearanceSession = 0
 
     private fun lineOptions(): List<Float> {
         val steps = ThemeTokens.readerLineSteps.coerceAtLeast(1)
@@ -1627,17 +2186,43 @@ class MainActivity : AppCompatActivity() {
             appearanceThemeIndex = themeIndex
             appearanceFontSize = fontSize
             appearanceLineHeight = lineHeight
+            appearanceReaderMode = readerMode
+            appearanceJustified = justified
+            appearanceFontPath = customFontPath
+            appearanceFontName = customFontName
         }
         val draft = ThemeTokens.themes[appearanceThemeIndex.coerceIn(0, ThemeTokens.themes.lastIndex)]
         val isPdfMode = pdfBook != null && book == null
+        val session = ++appearanceSession
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
 
         body.addView(
-            hbText("PAPER", 12f, draft.muted, HbookType.sansBold, 0.12f),
+            hbText("READING MODE", 12f, draft.muted, HbookType.sansBold, 0.12f),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(4)
+                bottomMargin = dp(8)
+            }
+        )
+        val modes = ReaderMode.entries
+        body.addView(
+            segmentControl(
+                draft,
+                modes.indexOf(appearanceReaderMode).coerceAtLeast(0),
+                modes.map { it.shortLabel },
+                modes.map { it.label }
+            ) { index ->
+                appearanceReaderMode = modes[index]
+                showAppearanceSheet(animate = false)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        body.addView(
+            hbText("PAPER", 12f, draft.muted, HbookType.sansBold, 0.12f),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(18)
                 bottomMargin = dp(10)
             }
         )
@@ -1851,18 +2436,88 @@ class MainActivity : AppCompatActivity() {
                 topMargin = dp(8)
             }
         )
+
+        body.addView(
+            hbText("TEXT ALIGNMENT", 12f, draft.muted, HbookType.sansBold, 0.12f),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(18)
+                bottomMargin = dp(8)
+            }
+        )
+        body.addView(
+            segmentControl(
+                draft,
+                if (appearanceJustified) 1 else 0,
+                listOf("Ragged", "Justify"),
+                listOf("Ragged text", "Justified text")
+            ) { index ->
+                appearanceJustified = index == 1
+                showAppearanceSheet(animate = false)
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        body.addView(
+            hbText("READING FONT", 12f, draft.muted, HbookType.sansBold, 0.12f),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(18)
+                bottomMargin = dp(4)
+            }
+        )
+        val fontRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(56)
+        }
+        val fontMeta = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fontMeta.addView(
+            hbText("Reading font", 14f, draft.fg, HbookType.sansBold),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        fontMeta.addView(
+            hbText(
+                appearanceFontName ?: "Built-in serif",
+                12f, draft.muted, HbookType.sans
+            ).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                textDirection = View.TEXT_DIRECTION_FIRST_STRONG
+                textAlignment = View.TEXT_ALIGNMENT_TEXT_START
+            },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(2)
+            }
+        )
+        fontRow.addView(
+            fontMeta,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        fontRow.addView(
+            hbTextButton(if (appearanceFontPath != null) "Change" else "Import", draft, draft.accent) {
+                pickFont()
+            }
+        )
+        if (appearanceFontPath != null) {
+            fontRow.addView(
+                hbTextButton("Reset", draft, draft.muted) {
+                    appearanceFontPath = null
+                    appearanceFontName = null
+                    showAppearanceSheet(animate = false)
+                }
+            )
+        }
+        body.addView(
+            fontRow,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
         }
 
         val applyButton = HbPrimaryButton(this).apply {
             configure(draft, "Apply")
             bindHbookClick {
-                themeIndex = appearanceThemeIndex
-                fontSize = appearanceFontSize
-                lineHeight = appearanceLineHeight
-                val y = lastScrollY
-                dismissSheet {
-                    if (screen == Screen.READER && (book != null || pdfBook != null)) buildReader(y) else buildHome()
-                }
+                isEnabled = false
+                alpha = 0.6f
+                applyAppearance()
             }
         }
         showSheet(
@@ -1871,8 +2526,123 @@ class MainActivity : AppCompatActivity() {
             subtitle = book?.title ?: pdfBook?.title,
             bodyContent = body,
             footer = sheetFooter(applyButton),
-            animate = animate
+            animate = animate,
+            onDismiss = {
+                // Sheet re-renders bump the session, so this only runs when the
+                // sheet truly closes and removes any imported-but-unapplied font.
+                if (appearanceSession == session) cleanupFontFiles(customFontPath)
+            }
         )
+    }
+
+    private fun applyAppearance() {
+        val targetMode = appearanceReaderMode
+        val isPdfMode = pdfBook != null && book == null
+        val targetFontPath = appearanceFontPath
+        val targetFontName = appearanceFontName
+        themeIndex = appearanceThemeIndex
+        fontSize = appearanceFontSize
+        lineHeight = appearanceLineHeight
+        readerMode = targetMode
+        settings.saveMode(targetMode)
+        if (!isPdfMode) {
+            justified = appearanceJustified
+            settings.saveJustified(justified)
+            if (targetFontPath != customFontPath || targetFontName != customFontName) {
+                customFontPath = targetFontPath
+                customFontName = targetFontName
+                settings.saveCustomFont(targetFontPath, targetFontName)
+                invalidateFontCache()
+                cleanupFontFiles(targetFontPath)
+            }
+        }
+        if (isPdfMode) {
+            val y = lastScrollY
+            dismissSheet {
+                if (screen == Screen.READER && pdfBook != null && book == null) {
+                    buildReader(y)
+                } else {
+                    buildHome()
+                }
+            }
+        } else {
+            captureEpubAnchor { anchor ->
+                dismissSheet {
+                    if (screen == Screen.READER && book != null) buildReader(anchor) else buildHome()
+                }
+            }
+        }
+    }
+
+    /** Read the current DOM character anchor before a relayout changes metrics. */
+    private fun captureEpubAnchor(onCaptured: (Int) -> Unit) {
+        val wv = web
+        if (wv == null || book == null) {
+            onCaptured(lastAnchor)
+            return
+        }
+        var delivered = false
+        fun deliver(value: Int) {
+            if (delivered) return
+            delivered = true
+            if (isFinishing || isDestroyed) return
+            onCaptured(if (value >= 0) value else lastAnchor)
+        }
+        try {
+            wv.evaluateJavascript(
+                "(function(){try{return (window.HbookPager&&HbookPager.capture)?" +
+                    "HbookPager.capture():null;}catch(e){return null;}})()"
+            ) { raw ->
+                val parsed = raw?.trim()?.removeSurrounding("\"")?.toIntOrNull()
+                deliver(parsed ?: lastAnchor)
+            }
+            wv.postDelayed({ deliver(lastAnchor) }, 250L)
+        } catch (_: Exception) {
+            deliver(lastAnchor)
+        }
+    }
+
+    private fun segmentControl(
+        theme: ThemeTokens.PaperTheme,
+        selectedIndex: Int,
+        labels: List<String>,
+        descriptions: List<String>,
+        onSelect: (Int) -> Unit,
+    ): LinearLayout {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = roundedBg(theme.bg, 14, theme.border, 1)
+        }
+        labels.forEachIndexed { index, label ->
+            val selected = index == selectedIndex
+            val seg = hbText(
+                label,
+                13f,
+                if (selected) theme.onAccent else theme.fg,
+                HbookType.sansBold
+            ).apply {
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                background = if (selected) roundedBg(theme.accent, 10) else null
+                isClickable = true
+                isFocusable = true
+                isSelected = selected
+                foreground = ripple(theme.tint, 10)
+                val description = descriptions.getOrElse(index) { label }
+                markAsButton(description + if (selected) ", selected" else "")
+                bindHbookClick { onSelect(index) }
+            }
+            outer.addView(
+                seg,
+                LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                    if (outer.childCount > 0) marginStart = dp(4)
+                }
+            )
+        }
+        return outer
     }
 
     private fun circleStepButton(
@@ -2270,45 +3040,12 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun showSelectionSheet(passage: String) {
+    private fun showNoteSheet(passage: String, start: Int = -1, end: Int = -1) {
+        val safePassage = passage.take(MAX_MARK_TEXT_CHARS)
         val t = appliedTheme()
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         body.addView(
-            passageBox(t, passage),
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(2)
-                bottomMargin = dp(12)
-            }
-        )
-        val actions = listOf(
-            Triple(R.drawable.ic_note, "Add note") {
-                dismissSheet { showNoteSheet(passage) }
-            },
-            Triple(R.drawable.ic_highlight, "Highlight") {
-                store.saveMark(bookKey, "Highlight", passage)
-                dismissSheet { showNotice("Highlighted", R.drawable.ic_check) }
-            },
-            Triple(R.drawable.ic_copy, "Copy") {
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Book selection", passage))
-                dismissSheet { showNotice("Copied", R.drawable.ic_check) }
-            },
-            Triple(R.drawable.ic_quote, "Create quote card") {
-                dismissSheet { showQuoteSheet(passage) }
-            }
-        )
-        body.addView(
-            actionRows(t, actions),
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
-        showSheet(t, "Selection", bodyContent = body, onDismiss = { clearWebSelection() }, returnFocus = web)
-    }
-
-    private fun showNoteSheet(passage: String) {
-        val t = appliedTheme()
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(
-            passageBox(t, passage),
+            passageBox(t, safePassage),
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(2)
                 bottomMargin = dp(12)
@@ -2368,7 +3105,9 @@ class MainActivity : AppCompatActivity() {
             configure(t, "Save note")
             bindHbookClick {
                 val noteText = input.text.toString().replace(Regex("\\s+"), " ").trim()
-                store.saveMark(bookKey, "Note", passage, noteText)
+                    .take(MAX_MARK_TEXT_CHARS)
+                store.saveMark(bookKey, "Note", safePassage, noteText)
+                saveSelectionAnchor("Note", safePassage, start, end)
                 dismissSheet { showNotice("Note saved", R.drawable.ic_check) }
             }
         }
@@ -2392,11 +3131,12 @@ class MainActivity : AppCompatActivity() {
         }, 260L)
     }
 
-    private fun showQuoteSheet(passage: String) {
+    private fun showQuoteSheet(passage: String, start: Int = -1, end: Int = -1) {
         val b = book ?: return
+        val safePassage = passage.take(MAX_MARK_TEXT_CHARS)
         val t = appliedTheme()
         val bitmap = QuoteCardRenderer.render(
-            QuoteCardRenderer.Params(passage, b.title, b.author, t)
+            QuoteCardRenderer.Params(safePassage, b.title, b.author, t)
         )
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val frame = SquareFrameLayout(this).apply {
@@ -2434,14 +3174,18 @@ class MainActivity : AppCompatActivity() {
             configure(t, "Share quote card", R.drawable.ic_share)
             bindHbookClick {
                 try {
-                    val file = File(cacheDir, "quote-${System.currentTimeMillis()}.png")
+                    val quotesDir = File(cacheDir, "quotes").apply { mkdirs() }
+                    val file = File(quotesDir, "quote-${System.currentTimeMillis()}.png")
                     file.outputStream().use { out ->
                         bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                     }
                     val uri = FileProvider.getUriForFile(
                         this@MainActivity, "${this@MainActivity.packageName}.files", file
                     )
-                    if (bookKey.isNotEmpty()) store.saveMark(bookKey, "Quote", passage)
+                    if (bookKey.isNotEmpty()) {
+                        store.saveMark(bookKey, "Quote", safePassage)
+                        saveSelectionAnchor("Quote", safePassage, start, end)
+                    }
                     clearWebSelection()
                     val send = Intent(Intent.ACTION_SEND).apply {
                         type = "image/png"
@@ -2469,11 +3213,13 @@ class MainActivity : AppCompatActivity() {
                 add(
                     Triple(R.drawable.ic_quote, "Create quote card") {
                         val passage = liveSelection.trim()
+                        val start = liveSelectionStart
+                        val end = liveSelectionEnd
                         if (passage.isBlank()) {
                             dismissSheet { showNotice("Select a passage, then create a quote card.") }
                         } else {
                             clearWebSelection()
-                            dismissSheet { showQuoteSheet(passage) }
+                            dismissSheet { showQuoteSheet(passage, start, end) }
                         }
                     }
                 )
@@ -2527,6 +3273,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun showErrorSheet(detail: String? = null) {
         val t = appliedTheme()
+        val raw = detail.orEmpty()
+        val lower = raw.lowercase(Locale.ROOT)
+        val protected = listOf("drm", "encrypted", "password protected", "encryption type").any { it in lower }
+        val tooLarge = listOf("too large", "exceeds size limit", "exceeds", "too many pages", "too many entries").any { it in lower }
+        val title = when {
+            protected -> "This book is protected"
+            tooLarge -> "This file is too large"
+            else -> "Could not open book"
+        }
+        val message = when {
+            protected -> "Hbook can only open DRM-free books. Choose a DRM-free copy of this title."
+            tooLarge -> "This book exceeds the safe size or page limit on this device. Try a smaller or optimized copy."
+            else -> "This file doesn\u2019t look like a readable book. Try an EPUB, PDF, MOBI, AZW3, FB2, TXT, or CBZ file."
+        }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -2544,16 +3304,13 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(dp(56), dp(56)).apply { bottomMargin = dp(14) }
         )
         body.addView(
-            hbText("Could not open book", 22f, t.fg, HbookType.serifBold).apply {
+            hbText(title, 22f, t.fg, HbookType.serifBold).apply {
                 gravity = Gravity.CENTER
             },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         body.addView(
-            hbText(
-                "This file doesn\u2019t look like a readable book. Try an EPUB, PDF, MOBI, AZW3, FB2, TXT, or CBZ file.",
-                15f, t.muted, HbookType.sans, 0f, 1.15f
-            ).apply {
+            hbText(message, 15f, t.muted, HbookType.sans, 0f, 1.15f).apply {
                 gravity = Gravity.CENTER
                 maxWidth = dp(282)
             },
@@ -2579,7 +3336,7 @@ class MainActivity : AppCompatActivity() {
         }
         showSheet(
             t,
-            "Could not open book",
+            title,
             headless = true,
             bodyContent = body,
             footer = sheetFooter(button)
@@ -2678,5 +3435,9 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val REQUEST_PICK = 41
+        private const val REQUEST_PICK_FONT = 42
+        private const val OPEN_AT_END = -1
+        private const val MAX_CUSTOM_FONT_BYTES = 2 * 1024 * 1024
+        private const val MAX_MARK_TEXT_CHARS = 20_000
     }
 }

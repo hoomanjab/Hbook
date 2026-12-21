@@ -11,7 +11,11 @@ class ReaderStore(context: Context) {
     fun saveMark(book: String, type: String, text: String, note: String = "") {
         val k = "$book.marks"
         val old = p.getString(k, "").orEmpty()
-        p.edit().putString(k, (old + "\n" + listOf(type, text, note).joinToString("\t")).trim()).apply()
+        val line = listOf(cleanField(type), cleanField(text), cleanField(note)).joinToString("\t")
+        p.edit().putString(k, (old + "\n" + line).trim()).apply()
     }
     fun marks(book: String) = p.getString("$book.marks", "").orEmpty().lines().filter { it.isNotBlank() }
+
+    private fun cleanField(value: String): String =
+        value.replace(Regex("[\\t\\r\\n]+"), " ").trim()
 }

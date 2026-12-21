@@ -21,10 +21,23 @@ data class EpubBook(val title: String, val author: String, val chapters: List<Ep
             val archive = File(root, "source.epub")
             context.contentResolver.openInputStream(uri).use { input ->
                 requireNotNull(input) { "Cannot read selected EPUB" }
-                archive.outputStream().use(input::copyTo)
+                archive.outputStream().use { output ->
+                    copyStreamLimited(
+                        input,
+                        output,
+                        BookLimits.MAX_ARCHIVE_BYTES,
+                        "EPUB file is too large"
+                    )
+                }
             }
             ZipFile(archive).use { zip ->
-                zip.entries().asSequence().forEach { entry ->
+                require(zip.size() <= BookLimits.MAX_ZIP_ENTRIES) {
+                    "EPUB archive has too many entries"
+                }
+                var extractedBytes = 0L
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
                     val raw = entry.name.replace('\\', '/')
                     val decoded = Uri.decode(raw)
                     require(
@@ -33,7 +46,7 @@ data class EpubBook(val title: String, val author: String, val chapters: List<Ep
                     ) { "Unsafe EPUB path" }
                     val parts = decoded.split('/').filter { it.isNotEmpty() && it != "." }
                     require(parts.none { it == ".." }) { "Unsafe EPUB path" }
-                    if (parts.isEmpty()) return@forEach
+                    if (parts.isEmpty()) continue
                     val target = File(root, parts.joinToString(File.separator)).canonicalFile
                     require(target.path == rootCanonical.path || target.path.startsWith(rootCanonical.path + File.separator)) {
                         "Unsafe EPUB path"
@@ -42,13 +55,31 @@ data class EpubBook(val title: String, val author: String, val chapters: List<Ep
                         target.mkdirs()
                     } else {
                         target.parentFile?.mkdirs()
-                        zip.getInputStream(entry).use { src -> target.outputStream().use(src::copyTo) }
+                        val remainingTotal = BookLimits.MAX_ZIP_TOTAL_BYTES - extractedBytes
+                        val limit = minOf(BookLimits.MAX_ZIP_ENTRY_BYTES, remainingTotal)
+                        require(limit > 0L) { "EPUB content is too large" }
+                        require(entry.size <= limit) { "EPUB entry is too large" }
+                        try {
+                            extractedBytes += zip.getInputStream(entry).use { src ->
+                                target.outputStream().use { dst ->
+                                    copyStreamLimited(
+                                        src,
+                                        dst,
+                                        limit,
+                                        "EPUB entry is too large"
+                                    )
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            target.delete()
+                            throw t
+                        }
                     }
                 }
             }
             val containerFiles = ArrayList<String>()
             val containerFile = File(root, "META-INF/container.xml")
-            if (containerFile.isFile) {
+            if (containerFile.isFile && containerFile.length() <= BookLimits.MAX_XML_BYTES) {
                 runCatching {
                     val container = parse(containerFile)
                     val rootfiles = container.getElementsByTagNameNS("*", "rootfile")
@@ -64,7 +95,9 @@ data class EpubBook(val title: String, val author: String, val chapters: List<Ep
                 val candidate = resolveCaseInsensitive(root, fullPath) ?: continue
                 if (!candidate.isFile) continue
                 val canonical = candidate.canonicalFile
-                if (canonical.path.startsWith(rootCanonical.path + File.separator)) {
+                if (canonical.path.startsWith(rootCanonical.path + File.separator) &&
+                    canonical.length() <= BookLimits.MAX_XML_BYTES
+                ) {
                     opf = canonical
                     break
                 }
@@ -72,7 +105,11 @@ data class EpubBook(val title: String, val author: String, val chapters: List<Ep
             if (opf == null) {
                 opf = root.walkTopDown()
                     .maxDepth(10)
-                    .filter { it.isFile && it.extension.equals("opf", ignoreCase = true) }
+                    .take(BookLimits.MAX_ZIP_ENTRIES)
+                    .filter {
+                        it.isFile && it.extension.equals("opf", ignoreCase = true) &&
+                            it.length() <= BookLimits.MAX_XML_BYTES
+                    }
                     .minByOrNull { it.path.count { ch -> ch == File.separatorChar } }
                     ?.canonicalFile
             }
@@ -107,7 +144,11 @@ data class EpubBook(val title: String, val author: String, val chapters: List<Ep
             val spine = pkg.getElementsByTagNameNS("*", "itemref").let {
                 if (it.length > 0) it else pkg.getElementsByTagName("itemref")
             }
+            require(spine.length <= BookLimits.MAX_CHAPTERS) {
+                "EPUB has too many spine items"
+            }
             val chapters = mutableListOf<EpubChapter>()
+            var totalChapterBytes = 0L
             for (i in 0 until spine.length) {
                 val idref = (spine.item(i) as? Element)?.getAttribute("idref")?.trim().orEmpty()
                 if (idref.isEmpty()) continue
@@ -120,11 +161,18 @@ data class EpubBook(val title: String, val author: String, val chapters: List<Ep
                 if (!canonical.path.startsWith(rootCanonical.path + File.separator)) {
                     throw IllegalArgumentException("Unsafe EPUB path")
                 }
+                val remainingTotal = BookLimits.MAX_TOTAL_CHAPTER_BYTES - totalChapterBytes
+                val limit = minOf(BookLimits.MAX_CHAPTER_BYTES, remainingTotal)
+                require(limit > 0L) { "EPUB chapters exceed size limit" }
                 val bytes = try {
-                    canonical.readBytes()
+                    readBytesLimited(canonical, limit)
+                        ?: throw IllegalArgumentException("EPUB chapter exceeds size limit")
+                } catch (e: IllegalArgumentException) {
+                    throw e
                 } catch (_: Exception) {
                     continue
                 }
+                totalChapterBytes += bytes.size
                 val html = decodeHtml(bytes)
                 val heading = extractHeading(html)
                 val chapterTitle = heading?.takeIf { it.isNotBlank() } ?: "Chapter ${chapters.size + 1}"
@@ -245,13 +293,16 @@ data class EpubBook(val title: String, val author: String, val chapters: List<Ep
             }
         }
 
-        private fun parse(file: File) = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = true
-            isExpandEntityReferences = false
-            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
-            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
-            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
-            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
-        }.newDocumentBuilder().parse(file)
+        private fun parse(file: File): org.w3c.dom.Document {
+            require(file.length() <= BookLimits.MAX_XML_BYTES) { "EPUB XML file is too large" }
+            return DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                isExpandEntityReferences = false
+                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+                runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            }.newDocumentBuilder().parse(file)
+        }
     }
 }
