@@ -3273,6 +3273,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun showErrorSheet(detail: String? = null) {
         val t = appliedTheme()
+        val raw = detail.orEmpty()
+        val lower = raw.lowercase(Locale.ROOT)
+        val protected = listOf("drm", "encrypted", "password protected", "encryption type").any { it in lower }
+        val tooLarge = listOf("too large", "exceeds size limit", "exceeds", "too many pages", "too many entries").any { it in lower }
+        val title = when {
+            protected -> "This book is protected"
+            tooLarge -> "This file is too large"
+            else -> "Could not open book"
+        }
+        val message = when {
+            protected -> "Hbook can only open DRM-free books. Choose a DRM-free copy of this title."
+            tooLarge -> "This book exceeds the safe size or page limit on this device. Try a smaller or optimized copy."
+            else -> "This file doesn\u2019t look like a readable book. Try an EPUB, PDF, MOBI, AZW3, FB2, TXT, or CBZ file."
+        }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -3290,16 +3304,13 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams(dp(56), dp(56)).apply { bottomMargin = dp(14) }
         )
         body.addView(
-            hbText("Could not open book", 22f, t.fg, HbookType.serifBold).apply {
+            hbText(title, 22f, t.fg, HbookType.serifBold).apply {
                 gravity = Gravity.CENTER
             },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         body.addView(
-            hbText(
-                "This file doesn\u2019t look like a readable book. Try an EPUB, PDF, MOBI, AZW3, FB2, TXT, or CBZ file.",
-                15f, t.muted, HbookType.sans, 0f, 1.15f
-            ).apply {
+            hbText(message, 15f, t.muted, HbookType.sans, 0f, 1.15f).apply {
                 gravity = Gravity.CENTER
                 maxWidth = dp(282)
             },
@@ -3325,7 +3336,7 @@ class MainActivity : AppCompatActivity() {
         }
         showSheet(
             t,
-            "Could not open book",
+            title,
             headless = true,
             bodyContent = body,
             footer = sheetFooter(button)

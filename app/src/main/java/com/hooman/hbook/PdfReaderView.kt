@@ -33,6 +33,7 @@ class PdfBook(val file: File, val title: String, val pageCount: Int, val ratios:
 private const val PDF_TAG = "HbookPdf"
 private const val PDF_MAX_PAGE_WIDTH = 1440
 private const val PDF_MAX_PAGE_HEIGHT = 2400
+private const val PDF_MAX_PAGES = 10_000
 
 /** Opens and validates PDF files using `android.graphics.pdf.PdfRenderer` (minSdk 26). */
 object PdfSupport {
@@ -46,6 +47,7 @@ object PdfSupport {
             renderer = opened
             val count = opened.pageCount
             require(count > 0) { "This PDF has no renderable pages" }
+            require(count <= PDF_MAX_PAGES) { "This PDF has too many pages (limit $PDF_MAX_PAGES)" }
             val ratios = FloatArray(count)
             for (i in 0 until count) {
                 val page = opened.openPage(i)
@@ -113,6 +115,7 @@ class PdfReaderView(
     private var downX = 0f
     private var downY = 0f
     private var downTime = 0L
+    @Volatile
     private var lastPageWidth = 0
     private var layoutWidth = 0
     private var layoutHeight = 0
@@ -139,6 +142,7 @@ class PdfReaderView(
         try {
             count = createdRenderer.pageCount
             require(count > 0) { "This PDF has no renderable pages" }
+            require(count <= PDF_MAX_PAGES) { "This PDF has too many pages (limit $PDF_MAX_PAGES)" }
             loadedRatios = if (ratiosHint.size == count) {
                 ratiosHint.copyOf()
             } else {
@@ -214,7 +218,7 @@ class PdfReaderView(
     }
 
     private fun updatePageHeights(viewWidth: Int, viewHeight: Int) {
-        if (viewWidth <= 0 || viewHeight <= 0) return
+        if (closed || viewWidth <= 0 || viewHeight <= 0) return
         val paged = readerMode.paged
         if (viewWidth == layoutWidth && viewHeight == layoutHeight && paged == layoutPaged) return
         layoutWidth = viewWidth
@@ -267,7 +271,7 @@ class PdfReaderView(
 
     override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
         super.onScrollChanged(l, t, oldl, oldt)
-        if (height == 0 || pageViews.isEmpty() || lastPageWidth <= 0) return
+        if (closed || height == 0 || pageViews.isEmpty() || lastPageWidth <= 0) return
         renderVisible()
         reportProgress()
     }
@@ -289,7 +293,7 @@ class PdfReaderView(
     }
 
     private fun reportProgress() {
-        if (pageViews.isEmpty() || height == 0 || lastPageWidth <= 0) return
+        if (closed || pageViews.isEmpty() || height == 0 || lastPageWidth <= 0) return
         val page = pageIndexAt(scrollY + height / 3).coerceIn(0, pageCount - 1)
         val offset = (scrollY - pageTops[page]).coerceAtLeast(0)
         if (page != lastReportedPage || offset != lastReportedOffset) {
@@ -300,7 +304,7 @@ class PdfReaderView(
     }
 
     private fun renderVisible() {
-        if (height == 0 || pageViews.isEmpty() || lastPageWidth <= 0) return
+        if (closed || height == 0 || pageViews.isEmpty() || lastPageWidth <= 0) return
         val first = pageIndexAt(scrollY)
         val last = pageIndexAt(scrollY + height)
         val from = max(0, first - 1)
@@ -467,12 +471,16 @@ class PdfReaderView(
         return true
     }
 
+    override fun onDetachedFromWindow() {
+        close()
+        super.onDetachedFromWindow()
+    }
+
     /** Release native PDF resources. Safe to call multiple times. */
     fun close() {
         if (closed) return
         closed = true
         pending.clear()
-        mainHandler.removeCallbacksAndMessages(null)
         // Queue cleanup behind any in-flight render on the same single thread
         // so the renderer is never closed while it is being used, without
         // blocking the UI thread when leaving the reader.

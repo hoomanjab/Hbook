@@ -106,9 +106,26 @@ object BookLoader {
             ?: "book"
     }
 
+    private fun displaySize(context: Context, uri: Uri): Long? {
+        var size: Long? = null
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (index >= 0 && !cursor.isNull(index)) size = cursor.getLong(index)
+                }
+            }
+        }
+        return size
+    }
+
     fun open(context: Context, uri: Uri): LoadedBook {
         val name = displayName(context, uri)
         val requestedExt = extensionOf(name)
+        val declaredSize = displaySize(context, uri)
+        if (declaredSize != null && declaredSize > BookLimits.MAX_ARCHIVE_BYTES) {
+            throw IllegalArgumentException("Selected file is too large")
+        }
         val root = File(
             context.cacheDir,
             "books/${uri.lastPathSegment?.hashCode() ?: System.currentTimeMillis()}"
@@ -117,16 +134,21 @@ object BookLoader {
         root.mkdirs()
         val copyName = if (requestedExt.isNotEmpty()) "source.$requestedExt" else "source.bin"
         val archive = File(root, copyName)
-        context.contentResolver.openInputStream(uri).use { input ->
-            requireNotNull(input) { "Cannot read selected file" }
-            archive.outputStream().use { output ->
-                copyStreamLimited(
-                    input,
-                    output,
-                    BookLimits.MAX_ARCHIVE_BYTES,
-                    "Selected file is too large"
-                )
+        try {
+            context.contentResolver.openInputStream(uri).use { input ->
+                requireNotNull(input) { "Cannot read selected file" }
+                archive.outputStream().use { output ->
+                    copyStreamLimited(
+                        input,
+                        output,
+                        BookLimits.MAX_ARCHIVE_BYTES,
+                        "Selected file is too large"
+                    )
+                }
             }
+        } catch (t: Throwable) {
+            root.deleteRecursively()
+            throw t
         }
 
         val ext = when {
