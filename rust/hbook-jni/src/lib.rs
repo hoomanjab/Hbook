@@ -13,9 +13,8 @@
 //! unwinding across the FFI boundary.
 
 use hbook_epub::EpubBook;
-use hbook_quote::{QuoteLayout, QuoteTheme};
 use hbook_store::{AndroidStore, Mark, MarkType, ReadingProgress, StoreBackend, StoreError};
-use jni::objects::{JClass, JString, JValue};
+use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jobject, jstring};
 use jni::JNIEnv;
 use once_cell::sync::OnceCell;
@@ -73,8 +72,8 @@ fn get_store() -> Option<&'static AndroidStore> {
 // EPUB Functions
 // ============================================================================
 
-/// Opaque pointer type for EpubBook
-pub type EpubBookHandle = *mut EpubBook;
+/// Opaque handle type for EpubBook registry entries.
+pub type EpubBookHandle = jlong;
 
 /// Open an EPUB file and return a handle
 ///
@@ -88,14 +87,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeOpenEpub(
     path: JString,
 ) -> jlong {
     crate::jni_fn_long!(env, _class, |env| -> Result<jlong, String> {
-        let path_str = env.get_string(&path)
-            .map_err(|e| format!("Invalid path string: {}", e))?
-            .to_string_lossy()
-            .to_string();
-
-        let book = EpubBook::open(&path_str).map_err(|e| e.to_string())?;
-        let boxed = Box::new(book);
-        Ok(Box::into_raw(boxed) as jlong)
+        crate::epub::open_epub(env, path).map_err(|e| e.to_string())
     })
 }
 
@@ -126,8 +118,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeOpenEpubIn(
             .to_string();
 
         let book = EpubBook::open_in(&path_str, &dir_str).map_err(|e| e.to_string())?;
-        let boxed = Box::new(book);
-        Ok(Box::into_raw(boxed) as jlong)
+        Ok(crate::epub::register_book(book))
     })
 }
 
@@ -165,7 +156,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeOpenBookIn(
             std::path::Path::new(&path_str),
             std::path::Path::new(&dir_str),
         )?;
-        Ok(Box::into_raw(Box::new(book)) as jlong)
+        Ok(crate::epub::register_book(book))
     })
 }
 
@@ -182,9 +173,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeFreeEpub(
     handle: jlong,
 ) {
     crate::jni_fn_void!(env, _class, |_env| -> Result<(), String> {
-        if handle != 0 {
-            let _ = Box::from_raw(handle as EpubBookHandle);
-        }
+        let _ = crate::epub::remove_book(handle);
         Ok(())
     })
 }
@@ -201,14 +190,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeGetEpubTitle(
     handle: jlong,
 ) -> jstring {
     crate::jni_fn_string!(env, _class, |env| -> Result<jstring, String> {
-        if handle == 0 {
-            return Err("Null handle".to_string());
-        }
-
-        let book = &*(handle as *const EpubBook);
-        let title = env.new_string(&book.title)
-            .map_err(|e| format!("Failed to create Java string: {}", e))?;
-        Ok(title.into_raw())
+        crate::epub::get_title(env, handle).map_err(|e| e.to_string())
     })
 }
 
@@ -224,14 +206,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeGetEpubAuthor
     handle: jlong,
 ) -> jstring {
     crate::jni_fn_string!(env, _class, |env| -> Result<jstring, String> {
-        if handle == 0 {
-            return Err("Null handle".to_string());
-        }
-
-        let book = &*(handle as *const EpubBook);
-        let author = env.new_string(&book.author)
-            .map_err(|e| format!("Failed to create Java string: {}", e))?;
-        Ok(author.into_raw())
+        crate::epub::get_author(env, handle).map_err(|e| e.to_string())
     })
 }
 
@@ -246,13 +221,8 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeGetEpubChapte
     _class: JClass,
     handle: jlong,
 ) -> jint {
-    crate::jni_fn_int!(env, _class, |_env| -> Result<jint, String> {
-        if handle == 0 {
-            return Err("Null handle".to_string());
-        }
-
-        let book = &*(handle as *const EpubBook);
-        Ok(book.chapters.len() as jint)
+    crate::jni_fn_int!(env, _class, |env| -> Result<jint, String> {
+        crate::epub::get_chapter_count(env, handle).map_err(|e| e.to_string())
     })
 }
 
@@ -269,48 +239,7 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeGetEpubChapte
     index: jint,
 ) -> jobject {
     crate::jni_fn_object!(env, _class, |env| -> Result<jobject, String> {
-        if handle == 0 || index < 0 {
-            return Err("Invalid handle or index".to_string());
-        }
-
-        let book = &*(handle as *const EpubBook);
-        let idx = index as usize;
-
-        if idx >= book.chapters.len() {
-            return Err("Chapter index out of bounds".to_string());
-        }
-
-        let chapter = &book.chapters[idx];
-
-        // Create Java EpubChapter object
-        let chapter_class = env.find_class("com/hooman/hbook/EpubChapter")
-            .map_err(|e| format!("EpubChapter class not found: {}", e))?;
-
-        let id = env.new_string(&chapter.id)
-            .map_err(|e| format!("Failed to create id string: {}", e))?;
-        let href = env.new_string(&chapter.href)
-            .map_err(|e| format!("Failed to create href string: {}", e))?;
-        let title = env.new_string(&chapter.title)
-            .map_err(|e| format!("Failed to create title string: {}", e))?;
-        let html = env.new_string(&chapter.html)
-            .map_err(|e| format!("Failed to create html string: {}", e))?;
-        let base_url = env.new_string(&chapter.base_url)
-            .map_err(|e| format!("Failed to create base_url string: {}", e))?;
-
-        let obj = env.new_object(
-            &chapter_class,
-            "<init>",
-            &[
-                JValue::from(&id),
-                JValue::from(&href),
-                JValue::from(&title),
-                JValue::from(&html),
-                JValue::from(&base_url),
-            ],
-        )
-        .map_err(|e| format!("Failed to create EpubChapter object: {}", e))?;
-
-        Ok(obj.into_raw())
+        crate::epub::get_chapter(env, handle, index).map_err(|e| e.to_string())
     })
 }
 
@@ -484,38 +413,8 @@ pub unsafe extern "system" fn Java_com_hooman_hbook_HbookJni_nativeCreateQuoteLa
     line_height: Jfloat,
 ) -> jstring {
     crate::jni_fn_string!(env, _class, |env| -> Result<jstring, String> {
-        let text_str = env.get_string(&text)
-            .map_err(|e| format!("Invalid text string: {}", e))?
-            .to_string_lossy()
-            .to_string();
-
-        let theme = match theme_ordinal {
-            0 => QuoteTheme::Ivory,
-            1 => QuoteTheme::White,
-            2 => QuoteTheme::Night,
-            3 => QuoteTheme::Moss,
-            4 => QuoteTheme::Rose,
-            5 => QuoteTheme::Petrol,
-            _ => QuoteTheme::Ivory,
-        };
-
-        let mut config = theme.to_config();
-        config.width = width as u32;
-        config.height = height as u32;
-        config.text_style.font_size = font_size as f32;
-        config.line_height = line_height;
-
-        let mut layout = QuoteLayout::new(config);
-        layout.wrap_text(&text_str).map_err(|e| e.to_string())?;
-
-        let render = layout.to_render_data();
-        let json = serde_json::to_string(&render)
-            .map_err(|_| "JSON serialization failed".to_string())?;
-
-        let jstring = env.new_string(json)
-            .map_err(|e| format!("Failed to create Java string: {}", e))?;
-
-        Ok(jstring.into_raw())
+        crate::quote::create_quote_layout(env, text, theme_ordinal, width, height, font_size, line_height)
+            .map_err(|e| e.to_string())
     })
 }
 

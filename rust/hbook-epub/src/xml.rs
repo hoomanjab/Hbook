@@ -5,8 +5,8 @@
 //! header. This module normalizes those cases before handing the document to
 //! `xmltree` (which uses a strict XML 1.0 parser).
 
-use std::fs;
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 use encoding_rs::Encoding;
@@ -14,14 +14,38 @@ use xmltree::{Element, XMLNode};
 
 use crate::{EpubError, Result};
 
+/// Maximum XML document size accepted for container/OPF parsing.
+pub(crate) const MAX_XML_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Maximum length of a character entity name (including `#x...` forms).
+const MAX_ENTITY_BYTES: usize = 40;
+
 /// Parse an XML file from disk, tolerating the common malformed-EPUB cases.
+///
+/// The file is read with a hard size limit so a hostile archive cannot force
+/// unbounded memory allocation.
 pub(crate) fn parse_file<P: AsRef<Path>>(path: P) -> Result<Element> {
-    let bytes = fs::read(path)?;
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_XML_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_XML_BYTES {
+        return Err(EpubError::InvalidStructure(format!(
+            "XML document exceeds {} bytes",
+            MAX_XML_BYTES
+        )));
+    }
     parse_bytes(&bytes)
 }
 
 /// Parse XML from raw bytes.
 pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<Element> {
+    if bytes.len() as u64 > MAX_XML_BYTES {
+        return Err(EpubError::InvalidStructure(format!(
+            "XML document exceeds {} bytes",
+            MAX_XML_BYTES
+        )));
+    }
     let decoded = decode_markup(bytes);
     let sanitized = sanitize_xml(&decoded);
     let nodes = Element::parse_all(Cursor::new(sanitized.into_bytes()))?;
@@ -36,6 +60,35 @@ pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<Element> {
         })
 }
 
+/// Detect BOM-less UTF-16 by the alternating NUL-byte pattern produced by
+/// ASCII markup encoded as UTF-16LE/BE.
+fn sniff_utf16(bytes: &[u8]) -> Option<&'static Encoding> {
+    let sample = &bytes[..bytes.len().min(256)];
+    let pairs = sample.len() / 2;
+    if pairs < 2 {
+        return None;
+    }
+    let mut even_nul = 0usize;
+    let mut odd_nul = 0usize;
+    for i in 0..pairs {
+        if sample[i * 2] == 0 {
+            even_nul += 1;
+        }
+        if sample[i * 2 + 1] == 0 {
+            odd_nul += 1;
+        }
+    }
+    // UTF-16LE ASCII text has NUL in the high (odd) byte; UTF-16BE has NUL in
+    // the high (even) byte. Require a strong asymmetric signal.
+    if odd_nul * 4 >= pairs && even_nul * 20 <= pairs {
+        Some(encoding_rs::UTF_16LE)
+    } else if even_nul * 4 >= pairs && odd_nul * 20 <= pairs {
+        Some(encoding_rs::UTF_16BE)
+    } else {
+        None
+    }
+}
+
 /// Decode XML/HTML bytes using BOM, declared encoding (`encoding=`/`charset=`),
 /// strict UTF-8, and finally the HTML default (windows-1252).
 ///
@@ -45,6 +98,14 @@ pub(crate) fn decode_markup(bytes: &[u8]) -> String {
         let (decoded, _, _) = encoding.decode(&bytes[bom_len..]);
         let text: &str = &decoded;
         return text.to_string();
+    }
+
+    // BOM-less UTF-16 is common in Windows-produced EPUBs and would otherwise
+    // pass strict UTF-8 validation while leaving NUL bytes between characters.
+    if let Some(encoding) = sniff_utf16(bytes) {
+        let (decoded, _, _) = encoding.decode(bytes);
+        let text: &str = &decoded;
+        return text.strip_prefix('\u{feff}').unwrap_or(text).to_string();
     }
 
     // Try strict UTF-8 first (the overwhelmingly common case).
@@ -142,7 +203,7 @@ fn sanitize_xml(text: &str) -> String {
         if working[i..].starts_with("<?") {
             if let Some(end) = working[i + 2..].find("?>") {
                 let section_end = i + 2 + end + 2;
-                output.push_str(&working[i..section_end]);
+                output.push_str(&strip_invalid_xml_chars(&working[i..section_end]));
                 i = section_end;
                 continue;
             }
@@ -163,24 +224,23 @@ fn sanitize_xml(text: &str) -> String {
         };
         if ch == '&' {
             let after = &working[i + 1..];
-            if let Some(semi) = after.find(';') {
+            if let Some(semi) = find_entity_end(after) {
                 let entity = &after[..semi];
-                if semi <= 40 && !entity.is_empty() {
-                    if matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos") {
-                        output.push('&');
-                        output.push_str(entity);
-                        output.push(';');
-                    } else if let Some(ch) = decode_entity(entity, true) {
-                        output.push_str(&escape_xml_char(ch));
-                    } else {
-                        // Unknown entity: keep it as literal text.
-                        output.push_str("&amp;");
-                        output.push_str(entity);
-                        output.push(';');
-                    }
-                    i += 1 + semi + 1;
-                    continue;
+                if matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos") {
+                    output.push('&');
+                    output.push_str(entity);
+                    output.push(';');
+                } else if let Some(ch) = decode_entity(entity, true) {
+                    output.push_str(&escape_xml_char(ch));
+                } else {
+                    // Unknown entity: keep it as literal text, escaping both
+                    // the leading ampersand and any markup-like characters.
+                    output.push_str("&amp;");
+                    output.push_str(&escape_xml_literal(entity));
+                    output.push(';');
                 }
+                i += 1 + semi + 1;
+                continue;
             }
             output.push_str("&amp;");
             i += 1;
@@ -224,17 +284,45 @@ fn find_doctype_end(text: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// Find the terminating `;` of an entity reference within a strict byte/name
+/// budget. Stops at any character that cannot belong to an entity name so a
+/// malformed ampersand never swallows the rest of the document.
+pub(crate) fn find_entity_end(after: &str) -> Option<usize> {
+    for (idx, ch) in after.char_indices() {
+        if idx > MAX_ENTITY_BYTES {
+            return None;
+        }
+        if ch == ';' {
+            return (idx > 0).then_some(idx);
+        }
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '#' | '_' | '-' | '.' | ':')) {
+            return None;
+        }
+    }
+    None
+}
+
 /// Decode a named or numeric character entity. When `xml_predefined` is true,
 /// the five XML built-ins are not handled here (callers keep them verbatim).
 pub(crate) fn decode_entity(entity: &str, xml_predefined: bool) -> Option<char> {
+    if entity.is_empty() || entity.len() > MAX_ENTITY_BYTES {
+        return None;
+    }
     if let Some(hex) = entity
         .strip_prefix("#x")
         .or_else(|| entity.strip_prefix("#X"))
     {
-        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .filter(|&ch| is_valid_xml_char(ch));
     }
     if let Some(dec) = entity.strip_prefix('#') {
-        return dec.parse::<u32>().ok().and_then(char::from_u32);
+        return dec
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .filter(|&ch| is_valid_xml_char(ch));
     }
     if xml_predefined && matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos") {
         return None;
@@ -287,15 +375,28 @@ pub(crate) fn decode_entity(entity: &str, xml_predefined: bool) -> Option<char> 
     Some(ch)
 }
 
-/// Escape a character that came from a decoded entity so the result is valid
-/// XML character data.
+/// Escape a character that came from a decoded entity so the result is safe
+/// XML in both element text and quoted attribute values.
 fn escape_xml_char(ch: char) -> String {
     match ch {
         '&' => "&amp;".to_string(),
         '<' => "&lt;".to_string(),
         '>' => "&gt;".to_string(),
-        _ => ch.to_string(),
+        '"' => "&quot;".to_string(),
+        '\'' => "&apos;".to_string(),
+        _ if is_valid_xml_char(ch) => ch.to_string(),
+        _ => String::new(),
     }
+}
+
+/// Escape literal text (an unrecognized entity body) for XML output, dropping
+/// characters that are illegal in XML 1.0.
+fn escape_xml_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        out.push_str(&escape_xml_char(ch));
+    }
+    out
 }
 
 fn strip_invalid_xml_chars(text: &str) -> String {
@@ -344,6 +445,85 @@ mod tests {
         assert!(matches!(
             result,
             Err(EpubError::InvalidStructure(_)) | Err(EpubError::Xml(_))
+        ));
+    }
+
+    fn utf16_bytes(text: &str, little_endian: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(text.len() * 2);
+        for unit in text.encode_utf16() {
+            let bytes = if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            };
+            out.extend_from_slice(&bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn test_decode_utf16_without_bom() {
+        let xml = r#"<?xml version="1.0"?><root><t>سلام دنیا</t></root>"#;
+        for little_endian in [true, false] {
+            let bytes = utf16_bytes(xml, little_endian);
+            assert_eq!(decode_markup(&bytes), xml);
+            let root = parse_bytes(&bytes).unwrap();
+            assert_eq!(root.name, "root");
+        }
+    }
+
+    #[test]
+    fn test_unknown_entities_cannot_break_attributes() {
+        let xml = br#"<root a="&x&quot; onload=&quot;evil">text &foo&bar; more</root>"#;
+        let root = parse_bytes(xml).unwrap();
+        assert_eq!(
+            root.attributes.get("a").map(String::as_str),
+            Some("&x\" onload=\"evil")
+        );
+        assert!(!root.attributes.contains_key("onload"));
+        let text: String = root
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                XMLNode::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "text &foo&bar; more");
+    }
+
+    #[test]
+    fn test_numeric_entities_are_validated_and_requoted() {
+        let xml =
+            br#"<root a="&#34;&#39;&#x22;">&#0;&#1;&#x110000;&#34;&#39;&#x1F600;</root>"#;
+        let root = parse_bytes(xml).unwrap();
+        assert_eq!(
+            root.attributes.get("a").map(String::as_str),
+            Some("\"'\"")
+        );
+        let text: String = root
+            .children
+            .iter()
+            .filter_map(|node| match node {
+                XMLNode::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "&#0;&#1;&#x110000;\"'\u{1F600}");
+    }
+
+    #[test]
+    fn test_unterminated_ampersand_is_literal() {
+        let root = parse_bytes(b"<root>a &amp b &unknown c</root>").unwrap();
+        assert_eq!(root.name, "root");
+    }
+
+    #[test]
+    fn test_parse_bytes_enforces_size_limit() {
+        let too_big = vec![b' '; MAX_XML_BYTES as usize + 1];
+        assert!(matches!(
+            parse_bytes(&too_big),
+            Err(EpubError::InvalidStructure(_))
         ));
     }
 }

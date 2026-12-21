@@ -30,11 +30,64 @@
 #![warn(missing_docs)]
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 use thiserror::Error;
 use zip::ZipArchive;
+
+/// Maximum compressed EPUB archive size accepted from disk.
+const MAX_EPUB_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum number of ZIP entries accepted in an EPUB archive.
+const MAX_EPUB_ENTRIES: usize = 10_000;
+/// Maximum uncompressed size of a single extracted ZIP entry.
+const MAX_EPUB_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum total uncompressed size of all extracted EPUB entries.
+const MAX_EPUB_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum size of a single decoded chapter document.
+const MAX_CHAPTER_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum total decoded chapter HTML retained in memory for one book.
+const MAX_TOTAL_CHAPTER_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum number of spine chapters processed for one book.
+const MAX_CHAPTERS: usize = 10_000;
+/// Maximum directory depth visited by the OPF fallback scan.
+const MAX_OPF_SCAN_DEPTH: usize = 8;
+/// Maximum entries inspected by the OPF fallback scan.
+const MAX_OPF_SCAN_ENTRIES: usize = 50_000;
+
+/// Resource limits applied while unpacking an EPUB archive.
+#[derive(Clone, Copy)]
+struct ExtractLimits {
+    max_archive_bytes: u64,
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+}
+
+impl Default for ExtractLimits {
+    fn default() -> Self {
+        Self {
+            max_archive_bytes: MAX_EPUB_ARCHIVE_BYTES,
+            max_entries: MAX_EPUB_ENTRIES,
+            max_entry_bytes: MAX_EPUB_ENTRY_BYTES,
+            max_total_bytes: MAX_EPUB_TOTAL_BYTES,
+        }
+    }
+}
+
+/// Read at most `limit` bytes from a file, returning `Ok(None)` when the file
+/// is larger than the limit.
+fn read_file_limited(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        Ok(None)
+    } else {
+        Ok(Some(bytes))
+    }
+}
 
 pub mod chapter;
 pub mod container;
@@ -239,11 +292,17 @@ impl EpubBook {
         }
         if selected_opf.is_none() {
             if let Some(fallback) = find_first_opf(&extract_root_canonical) {
+                let canonical = fs::canonicalize(&fallback)?;
+                if !canonical.starts_with(&extract_root_canonical) {
+                    return Err(EpubError::PathTraversal(
+                        "OPF fallback path escapes extraction directory".to_string(),
+                    ));
+                }
                 log::warn!(
                     "Using OPF fallback scan result: {}",
-                    fallback.display()
+                    canonical.display()
                 );
-                selected_opf = Some(fallback);
+                selected_opf = Some(canonical);
             }
         }
         let opf_path = selected_opf.ok_or_else(|| {
@@ -270,10 +329,18 @@ impl EpubBook {
 
         // Parse spine and extract chapters
         let spine = Spine::from_opf(&opf);
+        if spine.itemrefs.len() > MAX_CHAPTERS {
+            return Err(EpubError::InvalidStructure(format!(
+                "EPUB spine has too many items ({} > {})",
+                spine.itemrefs.len(),
+                MAX_CHAPTERS
+            )));
+        }
         let opf_dir_components: Vec<String> = opf_components
             [..opf_components.len().saturating_sub(1)]
             .to_vec();
         let mut chapters = Vec::with_capacity(spine.itemrefs.len());
+        let mut total_chapter_bytes: u64 = 0;
 
         for itemref in &spine.itemrefs {
             let Some((href, media_type)) = manifest.get(&itemref.idref) else {
@@ -311,8 +378,17 @@ impl EpubBook {
             }
 
             // Read and decode HTML content; skip unreadable items if others work.
-            let html_bytes = match fs::read(&chapter_path_canonical) {
-                Ok(bytes) => bytes,
+            // Reading is capped so a hostile chapter cannot exhaust memory.
+            let remaining_total = MAX_TOTAL_CHAPTER_BYTES.saturating_sub(total_chapter_bytes);
+            let chapter_limit = MAX_CHAPTER_BYTES.min(remaining_total);
+            let html_bytes = match read_file_limited(&chapter_path_canonical, chapter_limit) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    return Err(EpubError::InvalidStructure(format!(
+                        "EPUB chapter {} exceeds size limit",
+                        href
+                    )));
+                }
                 Err(error) => {
                     log::warn!(
                         "Skipping unreadable spine item {} ({}): {}",
@@ -323,6 +399,7 @@ impl EpubBook {
                     continue;
                 }
             };
+            total_chapter_bytes += html_bytes.len() as u64;
             let html = Self::decode_html(&html_bytes);
 
             // Extract heading for chapter title
@@ -360,13 +437,39 @@ impl EpubBook {
         })
     }
 
-    /// Extract EPUB archive with path traversal protection
+    /// Extract EPUB archive with path traversal protection.
+    ///
+    /// Entry count, per-entry size, and total extracted size are bounded; the
+    /// directory tree is created component-by-component without following
+    /// symlinks, and partially written entries are removed on failure.
     fn extract_epub<P: AsRef<Path>>(epub_path: P, extract_root: &Path) -> Result<()> {
-        let file = fs::File::open(epub_path)?;
-        let mut archive = ZipArchive::new(file)?;
-        fs::create_dir_all(extract_root)?;
+        Self::extract_epub_with_limits(epub_path, extract_root, ExtractLimits::default())
+    }
 
+    fn extract_epub_with_limits<P: AsRef<Path>>(
+        epub_path: P,
+        extract_root: &Path,
+        limits: ExtractLimits,
+    ) -> Result<()> {
+        let file = fs::File::open(epub_path)?;
+        let archive_size = file.metadata()?.len();
+        if archive_size > limits.max_archive_bytes {
+            return Err(EpubError::InvalidStructure(format!(
+                "EPUB archive exceeds {} bytes",
+                limits.max_archive_bytes
+            )));
+        }
+        let mut archive = ZipArchive::new(file)?;
+        if archive.len() > limits.max_entries {
+            return Err(EpubError::InvalidStructure(format!(
+                "EPUB archive has too many entries ({} > {})",
+                archive.len(),
+                limits.max_entries
+            )));
+        }
+        fs::create_dir_all(extract_root)?;
         let extract_root_canonical = fs::canonicalize(extract_root)?;
+        let mut total_bytes: u64 = 0;
 
         for i in 0..archive.len() {
             let mut entry = match archive.by_index(i) {
@@ -388,9 +491,7 @@ impl EpubBook {
 
             if normalized.starts_with('/')
                 || has_drive_prefix(&normalized)
-                || normalized
-                    .split('/')
-                    .any(|part| part == ".." || is_drive_component(part))
+                || normalized.split('/').any(is_unsafe_component)
             {
                 return Err(EpubError::PathTraversal(format!(
                     "Unsafe EPUB path: {}",
@@ -403,7 +504,7 @@ impl EpubBook {
                 if part.is_empty() || part == "." {
                     continue;
                 }
-                if part == ".." || is_drive_component(part) {
+                if is_unsafe_component(part) {
                     return Err(EpubError::PathTraversal(format!(
                         "Unsafe EPUB path: {}",
                         raw_name
@@ -415,32 +516,41 @@ impl EpubBook {
                 continue;
             }
 
-            let mut target_path = extract_root.to_path_buf();
-            for part in &relative_parts {
-                target_path.push(part);
-            }
-
-            let target_parent = target_path.parent().unwrap_or(extract_root);
-            fs::create_dir_all(target_parent)?;
-            let parent_canonical = fs::canonicalize(target_parent)?;
-            if !parent_canonical.starts_with(&extract_root_canonical)
-                && parent_canonical != extract_root_canonical
-            {
-                return Err(EpubError::PathTraversal(format!(
-                    "Unsafe EPUB path: {}",
-                    raw_name
-                )));
-            }
-
             let is_dir = entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
             if is_dir {
-                fs::create_dir_all(&target_path)?;
-            } else {
-                if let Some(parent) = target_path.parent() {
-                    fs::create_dir_all(parent)?;
+                ensure_safe_dir(&extract_root_canonical, &relative_parts, &raw_name)?;
+                continue;
+            }
+
+            let parent_parts = &relative_parts[..relative_parts.len().saturating_sub(1)];
+            let parent_dir = ensure_safe_dir(&extract_root_canonical, parent_parts, &raw_name)?;
+            let target_path = parent_dir.join(relative_parts[relative_parts.len() - 1]);
+            if let Ok(metadata) = fs::symlink_metadata(&target_path) {
+                if metadata.file_type().is_symlink() || metadata.is_dir() {
+                    return Err(EpubError::PathTraversal(format!(
+                        "Unsafe EPUB path: {}",
+                        raw_name
+                    )));
                 }
-                let mut outfile = fs::File::create(&target_path)?;
-                if let Err(error) = std::io::copy(&mut entry, &mut outfile) {
+            }
+
+            let remaining_total = limits.max_total_bytes.saturating_sub(total_bytes);
+            let limit = limits.max_entry_bytes.min(remaining_total);
+            let mut outfile = fs::File::create(&target_path)?;
+            let mut limited = (&mut entry).take(limit.saturating_add(1));
+            match std::io::copy(&mut limited, &mut outfile) {
+                Ok(written) => {
+                    if written > limit {
+                        drop(outfile);
+                        let _ = fs::remove_file(&target_path);
+                        return Err(EpubError::InvalidStructure(format!(
+                            "EPUB entry exceeds extraction size limit: {}",
+                            raw_name
+                        )));
+                    }
+                    total_bytes += written;
+                }
+                Err(error) => {
                     log::warn!("Skipping ZIP entry {} after read error: {}", raw_name, error);
                     drop(outfile);
                     let _ = fs::remove_file(&target_path);
@@ -545,7 +655,7 @@ impl EpubBook {
             result.push_str(&rest[..amp]);
             let after = &rest[amp + 1..];
 
-            if let Some(semi) = after.find(';') {
+            if let Some(semi) = xml::find_entity_end(after) {
                 let entity = &after[..semi];
                 let decoded = xml::decode_entity(entity, false);
 
@@ -603,7 +713,7 @@ fn normalize_href_components(base: &[String], href: &str) -> Result<Vec<String>>
                 }
             }
             other => {
-                if is_drive_component(other) {
+                if is_unsafe_component(other) {
                     return Err(EpubError::PathTraversal(format!(
                         "Unsafe EPUB href: {}",
                         href
@@ -617,7 +727,7 @@ fn normalize_href_components(base: &[String], href: &str) -> Result<Vec<String>>
 }
 
 /// Locate a path under `root` matching `components`, falling back to a
-/// case-insensitive directory walk when the exact path does not exist.
+/// Unicode/case-folded directory walk when the exact path does not exist.
 fn find_case_insensitive(root: &Path, components: &[String]) -> Option<PathBuf> {
     let mut current = root.to_path_buf();
     for component in components {
@@ -626,19 +736,81 @@ fn find_case_insensitive(root: &Path, components: &[String]) -> Option<PathBuf> 
             current = direct;
             continue;
         }
-        let target = component.to_lowercase();
-        let mut found: Option<PathBuf> = None;
-        if let Ok(entries) = fs::read_dir(&current) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().to_lowercase() == target {
-                    found = Some(entry.path());
-                    break;
-                }
+        let target_key = normalize_lookup_key(component);
+        let entries = fs::read_dir(&current).ok()?;
+        let mut best: Option<(std::ffi::OsString, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if normalize_lookup_key(&name.to_string_lossy()) != target_key {
+                continue;
+            }
+            let replace = match &best {
+                Some((best_name, _)) => &name < best_name,
+                None => true,
+            };
+            if replace {
+                best = Some((name, entry.path()));
             }
         }
-        current = found?;
+        current = best?.1;
     }
     Some(current)
+}
+
+/// Fold case, Arabic/Persian letter variants, tatweel, diacritics, and
+/// combining/format characters into a stable lookup key without external
+/// Unicode normalization tables.
+fn normalize_lookup_key(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if is_ignored_lookup_char(ch) {
+            continue;
+        }
+        let folded = match ch {
+            '\u{064A}' | '\u{06CC}' | '\u{0649}' | '\u{0626}' => '\u{06CC}',
+            '\u{0643}' | '\u{06A9}' | '\u{06AA}' => '\u{06A9}',
+            '\u{0629}' | '\u{06C0}' | '\u{06C2}' | '\u{0647}' => '\u{0647}',
+            '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0671}' => '\u{0627}',
+            '\u{0624}' => '\u{0648}',
+            other => other,
+        };
+        for lower in folded.to_lowercase() {
+            out.push(lower);
+        }
+    }
+    out
+}
+
+/// Characters ignored during filename lookup: tatweel, Arabic diacritics,
+/// general combining marks, zero-width/bidi format characters, and BOM.
+fn is_ignored_lookup_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x061C
+            | 0x0640
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2069
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+    )
 }
 
 fn has_drive_prefix(path: &str) -> bool {
@@ -646,9 +818,77 @@ fn has_drive_prefix(path: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-fn is_drive_component(component: &str) -> bool {
-    let bytes = component.as_bytes();
-    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+/// Reject path components that are unsafe on Windows or in general:
+/// `..`, drive prefixes, alternate data streams, control/NUL bytes, trailing
+/// dots/spaces, and reserved DOS device names.
+fn is_unsafe_component(component: &str) -> bool {
+    if component.is_empty() || component == "." {
+        return false;
+    }
+    if component == ".." {
+        return true;
+    }
+    if component
+        .chars()
+        .any(|ch| ch == '\0' || ch == ':' || (ch as u32) < 0x20 || (ch as u32) == 0x7F)
+    {
+        return true;
+    }
+    if component.ends_with('.') || component.ends_with(' ') {
+        return true;
+    }
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")) {
+        if matches!(rest.as_bytes(), [b'1'..=b'9']) {
+            return true;
+        }
+    }
+    matches!(
+        upper.as_str(),
+        "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    )
+}
+
+/// Create/verify a safe directory chain below a canonical extraction root,
+/// rejecting symlinks and non-directory components at every step.
+fn ensure_safe_dir(root_canonical: &Path, parts: &[&str], raw_name: &str) -> Result<PathBuf> {
+    let mut current = root_canonical.to_path_buf();
+    for part in parts {
+        let next = current.join(part);
+        match fs::symlink_metadata(&next) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(EpubError::PathTraversal(format!(
+                        "Unsafe EPUB path: {}",
+                        raw_name
+                    )));
+                }
+                current = next;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&next)?;
+                current = next;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(current)
 }
 
 /// Find the first `.opf` file under `root` (breadth-first, deterministic order)
@@ -657,22 +897,41 @@ fn find_first_opf(root: &Path) -> Option<PathBuf> {
     let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
         std::collections::VecDeque::new();
     queue.push_back((root.to_path_buf(), 0));
+    let mut visited = 0usize;
     while let Some((dir, depth)) = queue.pop_front() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_OPF_SCAN_ENTRIES {
+                log::warn!(
+                    "OPF fallback scan stopped after {} entries",
+                    MAX_OPF_SCAN_ENTRIES
+                );
+                return None;
+            }
+            children.push(entry.path());
+        }
         children.sort();
         for path in children {
-            if path.is_dir() {
-                if depth < 8 {
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                if depth < MAX_OPF_SCAN_DEPTH {
                     queue.push_back((path, depth + 1));
                 }
-            } else if path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("opf"))
-                .unwrap_or(false)
+            } else if metadata.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("opf"))
+                    .unwrap_or(false)
             {
                 return Some(path);
             }
@@ -1703,5 +1962,181 @@ mod tests {
         // Only HTML chapters should be included
         assert_eq!(book.chapters.len(), 1);
         assert_eq!(book.chapters[0].id, "ch1");
+    }
+
+    #[test]
+    fn test_rejects_unsafe_windows_components() {
+        let bad = [
+            "..",
+            "C:",
+            "C:evil",
+            "file.txt:stream",
+            "CON",
+            "con.txt",
+            "PRN",
+            "AUX.log",
+            "NUL",
+            "COM1",
+            "com9.xhtml",
+            "LPT1",
+            "trailing.",
+            "trailing ",
+            "bad\0name",
+            "control\u{1}",
+        ];
+        for component in bad {
+            assert!(
+                is_unsafe_component(component),
+                "expected rejection for {component:?}"
+            );
+        }
+        let good = [
+            "",
+            ".",
+            "OEBPS",
+            "chapter1.xhtml",
+            "file name.xhtml",
+            "a.b.c",
+            "COM10",
+            "console.txt",
+            "CONIN",
+            "images",
+        ];
+        for component in good {
+            assert!(
+                !is_unsafe_component(component),
+                "expected acceptance for {component:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_extract_rejects_windows_unsafe_paths() {
+        for bad in [
+            "OEBPS/file.txt:stream",
+            "OEBPS/CON.txt",
+            "OEBPS/trailing.",
+            "C:/evil.xhtml",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let epub_path = dir.path().join("unsafe.epub");
+            write_epub(&epub_path, &[(bad, b"x")]);
+            let result = EpubBook::open(&epub_path);
+            assert!(
+                matches!(result, Err(EpubError::PathTraversal(_))),
+                "expected traversal error for {bad:?}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_persian_arabic_lookup_normalization() {
+        assert_eq!(
+            normalize_lookup_key("\u{0643}\u{062A}\u{0627}\u{0628}\u{064A}"),
+            normalize_lookup_key("\u{06A9}\u{0650}\u{062A}\u{0627}\u{0628}\u{06CC}")
+        );
+        assert_eq!(
+            normalize_lookup_key("\u{0645}\u{062F}\u{0631}\u{0633}\u{0629}"),
+            normalize_lookup_key("\u{0645}\u{062F}\u{0631}\u{0633}\u{0647}")
+        );
+        assert_eq!(
+            normalize_lookup_key("\u{0640}\u{0645}\u{200C}\u{0644}"),
+            normalize_lookup_key("\u{0645}\u{0644}")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let epub_path = dir.path().join("persian.epub");
+        let opf = minimal_opf(
+            "<item id=\"ch1\" href=\"\u{06A9}\u{0650}\u{062A}\u{0627}\u{0628}\u{06CC}.xhtml\" media-type=\"application/xhtml+xml\"/>",
+            "<itemref idref=\"ch1\"/>",
+        );
+        let container = container_xml("OEBPS/content.opf");
+        write_epub(
+            &epub_path,
+            &[
+                ("META-INF/container.xml", &container),
+                ("OEBPS/content.opf", &opf),
+                (
+                    "OEBPS/\u{0643}\u{062A}\u{0627}\u{0628}\u{064A}.xhtml",
+                    b"<html><body><h1>Persian</h1></body></html>",
+                ),
+            ],
+        );
+        let book = EpubBook::open(&epub_path).unwrap();
+        assert_eq!(book.chapters.len(), 1);
+        assert_eq!(book.chapters[0].title, "Persian");
+    }
+
+    #[test]
+    fn test_extract_enforces_entry_and_size_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub_path = dir.path().join("limits.epub");
+        write_epub(&epub_path, &[("a.txt", b"12345"), ("b.txt", b"67890")]);
+
+        let base = ExtractLimits {
+            max_archive_bytes: 4096,
+            max_entries: 10,
+            max_entry_bytes: 1024,
+            max_total_bytes: 1024,
+        };
+
+        let entry_limit = dir.path().join("out-entries");
+        let result = EpubBook::extract_epub_with_limits(
+            &epub_path,
+            &entry_limit,
+            ExtractLimits {
+                max_entries: 1,
+                ..base
+            },
+        );
+        assert!(matches!(result, Err(EpubError::InvalidStructure(_))));
+
+        let size_limit = dir.path().join("out-entry-size");
+        let result = EpubBook::extract_epub_with_limits(
+            &epub_path,
+            &size_limit,
+            ExtractLimits {
+                max_entry_bytes: 4,
+                ..base
+            },
+        );
+        assert!(matches!(result, Err(EpubError::InvalidStructure(_))));
+        assert!(!size_limit.join("a.txt").exists());
+
+        let total_limit = dir.path().join("out-total-size");
+        let result = EpubBook::extract_epub_with_limits(
+            &epub_path,
+            &total_limit,
+            ExtractLimits {
+                max_total_bytes: 7,
+                ..base
+            },
+        );
+        assert!(matches!(result, Err(EpubError::InvalidStructure(_))));
+        assert!(total_limit.join("a.txt").exists());
+        assert!(!total_limit.join("b.txt").exists());
+
+        let archive_limit = dir.path().join("out-archive-size");
+        let result = EpubBook::extract_epub_with_limits(
+            &epub_path,
+            &archive_limit,
+            ExtractLimits {
+                max_archive_bytes: 10,
+                ..base
+            },
+        );
+        assert!(matches!(result, Err(EpubError::InvalidStructure(_))));
+    }
+
+    #[test]
+    fn test_read_file_limited_enforces_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chapter.xhtml");
+        fs::write(&path, b"1234567890").unwrap();
+        assert_eq!(
+            read_file_limited(&path, 10).unwrap(),
+            Some(b"1234567890".to_vec())
+        );
+        assert_eq!(read_file_limited(&path, 9).unwrap(), None);
     }
 }

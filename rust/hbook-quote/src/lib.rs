@@ -68,6 +68,75 @@ pub enum QuoteError {
 /// Result type for quote operations
 pub type Result<T> = std::result::Result<T, QuoteError>;
 
+/// Minimum accepted card dimension in pixels.
+pub const MIN_QUOTE_DIMENSION: u32 = 64;
+/// Maximum accepted card dimension in pixels.
+pub const MAX_QUOTE_DIMENSION: u32 = 8192;
+/// Minimum accepted font size in pixels.
+pub const MIN_QUOTE_FONT_SIZE: f32 = 8.0;
+/// Maximum accepted font size in pixels.
+pub const MAX_QUOTE_FONT_SIZE: f32 = 512.0;
+/// Maximum accepted line height in pixels.
+pub const MAX_QUOTE_LINE_HEIGHT: f32 = 1024.0;
+/// Maximum characters accepted in a single quote request.
+pub const MAX_QUOTE_TEXT_CHARS: usize = 20_000;
+
+/// Validate quote layout configuration bounds before laying out text.
+pub fn validate_config(config: &QuoteConfig) -> Result<()> {
+    if !(MIN_QUOTE_DIMENSION..=MAX_QUOTE_DIMENSION).contains(&config.width) {
+        return Err(QuoteError::InvalidConfig(format!(
+            "width {} outside {}..={}",
+            config.width, MIN_QUOTE_DIMENSION, MAX_QUOTE_DIMENSION
+        )));
+    }
+    if !(MIN_QUOTE_DIMENSION..=MAX_QUOTE_DIMENSION).contains(&config.height) {
+        return Err(QuoteError::InvalidConfig(format!(
+            "height {} outside {}..={}",
+            config.height, MIN_QUOTE_DIMENSION, MAX_QUOTE_DIMENSION
+        )));
+    }
+    if !config.padding.is_finite() || config.padding < 0.0 {
+        return Err(QuoteError::InvalidConfig(
+            "padding must be a finite non-negative number".to_string(),
+        ));
+    }
+    let width = config.width as f32;
+    let height = config.height as f32;
+    if config.padding * 2.0 >= width || config.padding * 2.0 >= height {
+        return Err(QuoteError::InvalidConfig(
+            "padding leaves no room for text".to_string(),
+        ));
+    }
+    let font_size = config.text_style.font_size;
+    if !font_size.is_finite() || !(MIN_QUOTE_FONT_SIZE..=MAX_QUOTE_FONT_SIZE).contains(&font_size) {
+        return Err(QuoteError::InvalidConfig(format!(
+            "font_size {font_size} outside {MIN_QUOTE_FONT_SIZE}..={MAX_QUOTE_FONT_SIZE}"
+        )));
+    }
+    if !config.line_height.is_finite()
+        || config.line_height <= 0.0
+        || config.line_height > MAX_QUOTE_LINE_HEIGHT
+    {
+        return Err(QuoteError::InvalidConfig(format!(
+            "line_height {} outside (0, {MAX_QUOTE_LINE_HEIGHT}]",
+            config.line_height
+        )));
+    }
+    if config.max_lines == 0 || config.max_lines > 200 {
+        return Err(QuoteError::InvalidConfig(format!(
+            "max_lines {} outside 1..=200",
+            config.max_lines
+        )));
+    }
+    if config.max_chars_per_line == 0 || config.max_chars_per_line > 500 {
+        return Err(QuoteError::InvalidConfig(format!(
+            "max_chars_per_line {} outside 1..=500",
+            config.max_chars_per_line
+        )));
+    }
+    Ok(())
+}
+
 /// Text style for quote rendering
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextStyle {
@@ -159,8 +228,13 @@ impl QuoteLayout {
 
     /// Wrap text into lines that fit the card
     pub fn wrap_text(&mut self, text: &str) -> Result<&Vec<String>> {
+        validate_config(&self.config)?;
         if text.trim().is_empty() {
             return Err(QuoteError::EmptyText);
+        }
+        let char_count = text.chars().count();
+        if char_count > MAX_QUOTE_TEXT_CHARS {
+            return Err(QuoteError::TextTooLong(char_count, MAX_QUOTE_TEXT_CHARS));
         }
 
         // Estimate max characters based on config
@@ -247,6 +321,9 @@ impl QuoteLayout {
 
     /// Check if text would fit without truncation
     pub fn would_fit(&self, text: &str) -> bool {
+        if validate_config(&self.config).is_err() {
+            return false;
+        }
         let wrapped = Self::wrapped_lines(text, self.config.max_chars_per_line);
         wrapped.len() <= self.config.max_lines
     }
@@ -469,6 +546,44 @@ mod tests {
         assert_eq!(render.height, 1080);
         assert_eq!(render.lines.len(), 1);
         assert_eq!(render.lines[0].text, "Test quote");
+    }
+
+    #[test]
+    fn test_validate_rejects_out_of_bounds_config() {
+        validate_config(&QuoteConfig::default()).unwrap();
+
+        let invalid = [
+            QuoteConfig { width: 0, ..Default::default() },
+            QuoteConfig { width: MAX_QUOTE_DIMENSION + 1, ..Default::default() },
+            QuoteConfig { height: MAX_QUOTE_DIMENSION + 1, ..Default::default() },
+            QuoteConfig { padding: 600.0, ..Default::default() },
+            QuoteConfig {
+                text_style: TextStyle { font_size: f32::NAN, ..Default::default() },
+                ..Default::default()
+            },
+            QuoteConfig { line_height: 0.0, ..Default::default() },
+            QuoteConfig { max_lines: 0, ..Default::default() },
+            QuoteConfig { max_chars_per_line: 0, ..Default::default() },
+        ];
+        for config in invalid {
+            assert!(matches!(validate_config(&config), Err(QuoteError::InvalidConfig(_))));
+        }
+    }
+
+    #[test]
+    fn test_wrap_text_rejects_oversized_input() {
+        let mut layout = QuoteLayout::new(QuoteConfig::default());
+        let huge = "a".repeat(MAX_QUOTE_TEXT_CHARS + 1);
+        assert!(matches!(layout.wrap_text(&huge), Err(QuoteError::TextTooLong(_, _))));
+    }
+
+    #[test]
+    fn test_wrap_text_rejects_invalid_config() {
+        let mut layout = QuoteLayout::new(QuoteConfig {
+            width: 0,
+            ..Default::default()
+        });
+        assert!(matches!(layout.wrap_text("hello"), Err(QuoteError::InvalidConfig(_))));
     }
 
     #[test]
